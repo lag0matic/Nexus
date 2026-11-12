@@ -46238,7 +46238,7 @@ fn observer_read(cmd: &str, args: &str) -> Result<serde_json::Value, String> {
                     }
                     "sats" => serde_json::to_value(get_satellites(app.state()).await?),
                     "dxped" => serde_json::to_value(
-                        get_dxped_windows(app.state(), app.state(), Some(7)).await?,
+                        get_dxped_windows(app.state(), app.state(), app.state(), Some(7)).await?,
                     ),
                     "waterfall" => {
                         serde_json::to_value(get_spectrum_row(app.state(), app.state())?)

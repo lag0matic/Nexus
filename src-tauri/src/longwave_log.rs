@@ -156,6 +156,7 @@ fn merge_history_at(
         updated,
         total,
         run: Some(run),
+        unmatched: 0,
     })
 }
 
@@ -567,6 +568,10 @@ mod tests {
             "the existing call-history panel sees the imported contact"
         );
         assert!(first.run.is_some());
+        assert_eq!(
+            first.unmatched, 0,
+            "Longwave imports are contacts, not LoTW reports"
+        );
         let second = merge_history(&engine, "https://log.example.invalid", "book", &text).unwrap();
         assert_eq!((second.added, second.updated, second.total), (0, 0, 2));
         let empty = merge_history(
