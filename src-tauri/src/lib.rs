@@ -42469,6 +42469,7 @@ mod upload_record_tests {
                     wrl_on: false,
                     n3fjp_on,
                     cloudlog_on: false,
+                    longwave_on: false,
                 },
                 wait,
                 NOW,
@@ -42761,6 +42762,7 @@ mod upload_record_tests {
                 wrl_on: false,
                 n3fjp_on: true,
                 cloudlog_on: false,
+                longwave_on: false,
             };
             delete(&engine, &gone);
             let failed = crate::auto_push_one(
@@ -42811,6 +42813,7 @@ mod upload_record_tests {
                 wrl_on: false,
                 n3fjp_on: true,
                 cloudlog_on: true,
+                longwave_on: false,
             };
             let both = legs::N3FJP | legs::CLOUDLOG;
             let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
