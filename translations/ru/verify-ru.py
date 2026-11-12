@@ -28,11 +28,11 @@ sys.stdout.reconfigure(encoding='utf-8')
 # file it just wrote. Do not edit them by hand: a pin that disagrees with the CSV beside it
 # reports a translator's untouched file as damaged.
 # >>> make-kit pins
-EXPECTED_ROWS = 10998
-EXPECTED_KEYS_SHA = '7f101d080f36e02ebc8149f7e113b42944bf002ee0015c62cb68983cc665b3f2'
-EXPECTED_ENGLISH_SHA = 'acddc7671a9a5b39cdc621f2bf427f0ca2e90d61ff4c1e0c35080068a6d5b01b'
-EXPECTED_DNT_SHA = '39796d7796ac58357d26ba91a3ef5c8d0e8de9ee8485f086735c0268ca68b214'
-EXPECTED_TIERS = {1: 1024, 2: 366, 3: 2024, 4: 624, 5: 4473, 6: 2487}
+EXPECTED_ROWS = 11186
+EXPECTED_KEYS_SHA = 'a54f5f04654175dc4d7f81dac11bc4d7a73c6967e9602c111506429ca24ce9a3'
+EXPECTED_ENGLISH_SHA = 'b54ef866ad5dbe6626412834c7310ca3fa8c4e7145e046328da73b98c9247362'
+EXPECTED_DNT_SHA = '16527d5d63d6febbbfca7d878aa813060e96e37068c855737b03563e1fffa1df'
+EXPECTED_TIERS = {1: 1037, 2: 366, 3: 2075, 4: 639, 5: 4573, 6: 2496}
 # <<< make-kit pins
 COLUMNS = ['priority', 'key', 'english', 'russian', 'do_not_translate', 'notes']
 

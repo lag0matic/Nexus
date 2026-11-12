@@ -141,7 +141,7 @@ fn merge_history_at(
             Ok(())
         })
     });
-    let (added, skipped, updated, total) = made?;
+    let (added, skipped, updated, total, _) = made?;
     durability
         .wait(tempo_app::logstore::DURABLE_WAIT)
         .map_err(crate::durability_failed)?;

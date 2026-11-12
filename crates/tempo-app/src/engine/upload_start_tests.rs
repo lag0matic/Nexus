@@ -19,7 +19,7 @@ use crate::station::UploadStart;
 const ANSWERED_AT: u64 = 1_790_000_000;
 
 /// The three services with a per-contact upload record, and so a start point.
-const BOOK: u8 = upload_legs::QRZ | upload_legs::CLUBLOG | upload_legs::EQSL;
+const BOOK: u16 = upload_legs::QRZ | upload_legs::CLUBLOG | upload_legs::EQSL;
 
 /// Three contacts from 2019, as an import from another program brings them: sent nowhere.
 const OLD_LOG: &str = "<EOH>\n\
@@ -45,7 +45,7 @@ fn station_with_an_imported_log() -> Engine {
 }
 
 /// What is waiting to go, by call and owed services; the queue is emptied.
-fn waiting(e: &mut Engine) -> Vec<(String, u8)> {
+fn waiting(e: &mut Engine) -> Vec<(String, u16)> {
     e.take_pending_uploads()
         .into_iter()
         .map(|p| (p.rec.call, p.legs))
@@ -54,7 +54,7 @@ fn waiting(e: &mut Engine) -> Vec<(String, u8)> {
 
 /// What a catch-up on `legs` sends with the start points `start` (the sweep a saved login runs),
 /// by call and owed services.
-fn swept(e: &mut Engine, legs: u8, start: UploadStart) -> Vec<(String, u8)> {
+fn swept(e: &mut Engine, legs: u16, start: UploadStart) -> Vec<(String, u16)> {
     let _ = e.take_pending_uploads();
     e.requeue_failed_uploads_from(legs, start);
     waiting(e)
@@ -62,14 +62,14 @@ fn swept(e: &mut Engine, legs: u8, start: UploadStart) -> Vec<(String, u8)> {
 
 /// The operator's answer for `leg` given at `at`, on `start`, and what the setter then does to
 /// what is waiting to go (`save_upload_login` in the app).
-fn answer(e: &mut Engine, start: &mut UploadStart, leg: u8, send_old: bool, at: u64) {
+fn answer(e: &mut Engine, start: &mut UploadStart, leg: u16, send_old: bool, at: u64) {
     start.answer(leg, send_old, at);
     if let Some(from) = start.of_leg(leg) {
         e.drop_waiting_before(leg, from);
     }
 }
 
-fn owed(calls: &[&str], legs: u8) -> Vec<(String, u8)> {
+fn owed(calls: &[&str], legs: u16) -> Vec<(String, u16)> {
     calls.iter().map(|c| (c.to_string(), legs)).collect()
 }
 

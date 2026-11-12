@@ -348,7 +348,7 @@ fn the_one_change_stores_what_the_form_s_three_commands_stored() {
             .map(|(n, o)| aligned(n, o))
             .collect();
         assert_eq!(now, was, "{}: the stored contacts differ", draft.what);
-        let sent = |e: &mut Engine| -> Vec<(QsoRecord, u8)> {
+        let sent = |e: &mut Engine| -> Vec<(QsoRecord, u16)> {
             e.take_pending_uploads()
                 .into_iter()
                 .map(|p| (p.rec, p.legs))

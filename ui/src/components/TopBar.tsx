@@ -1,8 +1,8 @@
 // ⚠️ THIS FILE IS **PARTIAL** ON THE i18n LIST (i18n/hardcoded-strings.test.ts), and what is
 // deferred is the TX CLUSTER: TX On/Off (its two tooltip arms state the abort semantics — "an
 // FT over already in flight finishes" — and its labels name the latch), TUNE and STOP TX, which
-// key and cut a carrier, and the TX WATCHDOG chip, which is what the watchdog says when it has
-// halted a transmission. Transmit-path controls and their accessible names move in their own
+// key and cut a carrier. (The TX WATCHDOG chip was deferred with them; since 2026-11-07 the
+// watchdog's halt is a status-lane item App raises in catalog words.) Transmit-path controls and their accessible names move in their own
 // batch, with the stop-line sweeps re-run. Everything else here is migrated under `topbar.*`.
 //
 // The units rule lands on the BAR: every tier and mode name, the DT and clock readouts, the
@@ -12,6 +12,7 @@ import { useEffect, useId, useState, type ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { TunerToggle } from './TunerToggle'
 import { BrowserPanelShare } from './BrowserPanelShare'
+import { ListenLevel } from './ListenLevel'
 import type { BandChannel, LinkState, RadioStatus, RadioSummary, StationProfileChoice, Tier } from '../types'
 import { isOnAir, isRxOnly } from '../types'
 import { Menu } from './ui/Menu'
@@ -94,6 +95,10 @@ interface Props {
    * ⚠️ ITS OWN FLAG, NOT `hideDigitalChrome`: that one also hides the TX cluster, and on Field
    * Day and the other screens without a cockpit the cluster is the only Stop TX. */
   ftScreen?: boolean
+  /** This screen's TX strip draws the transmitter alarm cell, which shows every critical lane item beside
+   *  Stop TX, so the lane here may be cut on a full line (cockpit-panes.css `.status-lane`). Without one, the lane
+   *  keeps a critical item's flag and announces it as an alert. */
+  alarmCell?: boolean
   mycall: string
   mygrid: string
   radio: RadioStatus
@@ -150,6 +155,10 @@ interface Props {
    *  of drawing it as a line of its own under the bar. It is the bar's last group. Absent ⇒ the bar is
    *  exactly what it was. */
   nowBar?: ReactNode
+  /** #468: the listening level (Settings ▸ Radio ▸ Receive audio on this computer). App passes it
+   *  while that audio is switched on, and the RX level meter then opens its slider; absent ⇒ the
+   *  meter is a meter only. */
+  listenLevel?: { level: number; onCommit: (level: number) => Promise<unknown> }
 }
 
 // The robust tier is TempoDeep — a non-coherent, fading-resilient 15 s mode that
@@ -410,8 +419,10 @@ export function TopBar({
   hideFrequencyControl,
   hideDigitalChrome,
   ftScreen = false,
+  alarmCell = false,
   showLocalClock = false,
   nowBar,
+  listenLevel,
 }: Props) {
   // md and lg (features/compactChrome): the eleven tier pills are one menu button, as they are on the
   // FT screens at the small size, so the bar is one row. xl keeps the pills, which fit there.
@@ -595,6 +606,30 @@ export function TopBar({
         )}
       </div>
 
+      {/* THE STATUS LANE: ALWAYS DRAWN, and HERE, right after the brand group, so it is the item in front of
+          the group that carries the bar's free room (the readout's `margin-left: auto`, or the TX/RX group's
+          where there is no readout). A zero-basis grower takes exactly the room that margin had, so nothing
+          after it moves, empty or full. Inside the TX/RX group it made the group grow when a message came,
+          the margin went to 0, and the bar's own Stop TX slid left: 937 → 450 px at 1920x1080 on the
+          Logbook (cockpit-panes.css `.status-lane`).
+          The TX watchdog's halt is a CRITICAL LANE ITEM (App), not a chip of its own; REC rides in the lane
+          too; on the operating screens every critical item is also shown beside Stop TX on the TX strip. */}
+      <StatusLane
+        keepCritical={!alarmCell}
+        lead={
+          radio.qsoRecording ? (
+            <button
+              type="button"
+              className="topbar-rec"
+              onClick={() => onStopRecording?.()}
+              title={t('topbar.recording.title')}
+            >
+              ● {REC}
+            </button>
+          ) : undefined
+        }
+      />
+
       {!hideFrequencyControl && (
         <div className="topbar-group radio-readout">
           <FrequencyControl
@@ -627,25 +662,23 @@ export function TopBar({
 
         {/* Live-polled meter (100 ms, lock-free backend) — the meter's own title carries the
             live dB readout, so the wrapper title stays static. */}
-        <div className="rx-level" title={t('topbar.rxLevel.title')}>
-          <span className="rx-level-label">{RX}</span>
-          <LiveLevelMeter label={t('topbar.rxLevel.label')} variant="compact" />
-        </div>
-
-        {radio.qsoRecording && (
-          <button
-            type="button"
-            className="topbar-rec"
-            onClick={() => onStopRecording?.()}
-            title={t('topbar.recording.title')}
-          >
-            ● {REC}
-          </button>
+        {/* #468: while receive audio plays here, the meter is also the listening level's button
+            (ListenLevel): the bar gets no new width. */}
+        {listenLevel ? (
+          <ListenLevel className="rx-level" level={listenLevel.level} onCommit={listenLevel.onCommit}>
+            <span className="rx-level-label">{RX}</span>
+            <LiveLevelMeter label={t('topbar.rxLevel.label')} variant="compact" />
+          </ListenLevel>
+        ) : (
+          <div className="rx-level" title={t('topbar.rxLevel.title')}>
+            <span className="rx-level-label">{RX}</span>
+            <LiveLevelMeter label={t('topbar.rxLevel.label')} variant="compact" />
+          </div>
         )}
 
         {!hideTxControls && !hideDigitalChrome && (
         <div className="op-controls" role="group" aria-label={t('topbar.txControls.aria')}>
-          {/* ⚠️ DEFERRED, the three controls below and the watchdog chip after them: TX On/Off's
+          {/* ⚠️ DEFERRED, the three controls below: TX On/Off's
               tooltip states the abort semantics, Tune keys a carrier and Stop TX cuts an over in
               flight. They move in the transmit-path batch — see this file's header. */}
           <button
@@ -669,6 +702,7 @@ export function TopBar({
           <button
             type="button"
             className="op-btn stop"
+            data-stop-control="stop-tx"
             onClick={onHaltTx}
             title="Stop transmitting immediately — cuts even an over already in flight"
           >
@@ -686,13 +720,6 @@ export function TopBar({
         </div>
         )}
 
-        {radio.txWatchdog && (
-          <span className="watchdog-chip" role="alert" title="Transmit was auto-halted by the TX watchdog. Click TX On to re-enable.">
-            ⚠ TX watchdog — auto-halted
-          </span>
-        )}
-
-        <StatusLane />
         {!hideDigitalChrome && (
           <div className="slot-clock" title={t('topbar.slotClock.title')}>
             <span className="slot-count">{countdown}s</span>

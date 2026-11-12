@@ -579,6 +579,15 @@ pub(crate) fn set_extra(r: &mut QsoRecord, name: &str, value: Option<String>) {
 pub(crate) fn fields_set(r: &mut QsoRecord, fields: &[(String, Option<String>)]) {
     let before = r.clone();
     for (tag, value) in fields {
+        // Clearing an IOTA reference Nexus filled at log time (`FieldEdit::check`), the one
+        // modelled field named here: its marks follow in `offer::unmark_edited`. Any other
+        // reference stays.
+        if tag == "IOTA" {
+            if value.is_none() && offer::is_offer_held(r, "IOTA") {
+                r.ota.iota = None;
+            }
+            continue;
+        }
         set_extra(r, tag, value.clone());
         if SELF_FILLED_TAGS.contains(&tag.as_str())
             && extra_value(&before, tag) != extra_value(r, tag)
@@ -1117,8 +1126,8 @@ impl UploadHealth {
             ),
         ] {
             // `when_unix == 0` is not a date. The ADIF reader synthesises an
-            // `Accepted` stamp for any imported record carrying `LOTW_QSL_SENT=Y`,
-            // with no time to give it — counting those would tell every operator with
+            // `Accepted` stamp for any imported record carrying `LOTW_QSL_SENT=Y`
+            // (or `EQSL_QSL_SENT=Y`), with no time to give it — counting those would tell every operator with
             // an imported legacy log that their last LoTW upload was 1 Jan 1970.
             let Some(s) = status.filter(|s| s.when_unix > 0) else {
                 continue;
@@ -1496,6 +1505,9 @@ impl Logbook {
     ///
     /// `prepare` must not change what identifies a record (call, band, mode, start time): the
     /// dedup key is taken before it runs.
+    ///
+    /// eQSL's InBox is cards, not a log, and is imported as Sync eQSL merges it
+    /// ([`Self::import_eqsl_inbox`]).
     pub fn import_adif_with(
         &mut self,
         text: &str,
@@ -1517,6 +1529,9 @@ impl Logbook {
         mut prepare: impl FnMut(&mut QsoRecord),
         upgrade: bool,
     ) -> (Vec<QsoRecord>, usize, usize) {
+        if crate::eqsl::is_eqsl_adif(text) {
+            return self.import_eqsl_inbox(text, upgrade);
+        }
         // Held records by dedup identity → index, so a dupe can be upgraded in
         // place and not merely counted. First index wins (log order), matching
         // the oldest-first consume order `reconcile` uses for repeated keys.
@@ -1607,6 +1622,38 @@ impl Logbook {
             }
         }
         (added, skipped, merged)
+    }
+
+    /// Import of eQSL's InBox, downloaded by hand at eqsl.cc: what Sync eQSL makes of the same
+    /// download. The file is known as the sync knows its download
+    /// ([`crate::eqsl::is_eqsl_adif`]: its header names eQSL's DownloadInBox as the program that
+    /// wrote it, and it does not open like a page); an ADIF any other program wrote, whatever its
+    /// rows hold, is a log and imports as one.
+    ///
+    /// Each row is a card: the SENDER's record of a contact with the operator, at the sender's
+    /// time and with the sender's sent mark. Imported as a log, a card missed its contact's second
+    /// and came in as a second contact with that mark on it, and a card for a contact the log
+    /// lacks came in as a QSO the operator never logged. Here the rows are read as the sync reads
+    /// them ([`report_rows`]) and merged as it merges them ([`crate::reconcile::reconcile`]): a card
+    /// confirms the contact it pairs with, and adds none.
+    ///
+    /// `skipped` counts the cards that paired (each restates a contact the log holds), `merged`
+    /// the contacts they changed. A contact is written back only when it changed, as the import's
+    /// own upgrades are. Without `upgrade` ("Import new only") nothing is written: an InBox adds
+    /// no contact, so it leaves every contact as it is and only counts the cards that pair.
+    fn import_eqsl_inbox(&mut self, text: &str, upgrade: bool) -> (Vec<QsoRecord>, usize, usize) {
+        let mut upgraded: Vec<Arc<QsoRecord>> = self.records.to_vec();
+        let summary = crate::reconcile::reconcile(&mut upgraded[..], &report_rows(text));
+        let mut merged = 0;
+        if upgrade {
+            for (i, row) in upgraded.into_iter().enumerate() {
+                if !Arc::ptr_eq(&row, &self.records[i]) && *row != *self.records[i] {
+                    self.records[i] = row;
+                    merged += 1;
+                }
+            }
+        }
+        (Vec::new(), summary.matched, merged)
     }
 
     /// Reconcile the on-disk copy of this log back into memory — the two-instance-safe recovery.
@@ -2353,8 +2400,9 @@ impl Logbook {
         if new {
             file.write_all(adif_header().as_bytes())?;
         }
-        // The operator's OWN log: everything they typed, private note included.
-        file.write_all(adif_record_own_log(rec).as_bytes())?;
+        // The operator's OWN log as it leaves Nexus: everything they typed, private note
+        // included, and not the path Nexus graded ([`Audience::OwnFile`]).
+        file.write_all(adif_record_own_file(rec).as_bytes())?;
         let mut parent = None;
         #[cfg(unix)]
         if receipt && new {
@@ -2502,6 +2550,28 @@ impl Logbook {
         settings_call: Option<&str>,
     ) -> crate::reconcile::ReconcileSummary {
         crate::reconcile::reconcile_lotw(&mut self.records[..], &report_rows(text), settings_call)
+    }
+
+    /// Import ADIF's "Add the unmatched rows as new contacts" for a LoTW report: the rows
+    /// [`merge_lotw_report`](Self::merge_lotw_report) counts as matching no contact appended as
+    /// contacts, marked uploaded to LoTW at `when_unix`
+    /// ([`crate::reconcile::add_lotw_orphans`]). How many it added. Pure merge — call
+    /// [`save`](Self::save) to persist.
+    pub fn add_lotw_orphans(
+        &mut self,
+        text: &str,
+        settings_call: Option<&str>,
+        when_unix: i64,
+    ) -> usize {
+        let before = self.records.len();
+        let added = crate::reconcile::add_lotw_orphans(
+            &mut *self.records,
+            &report_rows(text),
+            settings_call,
+            when_unix,
+        );
+        self.settle_new_ids(before);
+        added.len()
     }
 
     /// Two-way merge of a DOWNLOADED logbook (a QRZ Logbook FETCH — the operator's own
@@ -2814,8 +2884,9 @@ pub enum ExportKind {
 /// One export, built a contact at a time, in log order — THE rules of the Logbook's exports,
 /// written once for whoever holds the log: [`Logbook`] hands it its records, and a reader of the
 /// logbook store hands it the rows it streams (SPEC-2 v3 C15), so the two cannot come out
-/// different. The operator's own copy of every record ([`adif_record_own_log`]): a backup that
-/// dropped their private notes would lose them for good on the next re-import.
+/// different. The operator's own copy of every record as it leaves Nexus
+/// ([`adif_record_own_file`]): a backup that dropped their private notes would lose them for good
+/// on the next re-import. Only the path Nexus graded stays behind.
 #[derive(Debug, Clone)]
 pub struct Export {
     rule: ExportRule,
@@ -2892,7 +2963,7 @@ impl Export {
         match &self.rule {
             ExportRule::Adif { from, to } => {
                 if in_range(*from, *to) {
-                    self.out.push_str(&adif_record_own_log(r));
+                    self.out.push_str(&adif_record_own_file(r));
                 }
             }
             ExportRule::Csv { from, to } => {
@@ -2924,7 +2995,7 @@ impl Export {
                     .map(|o| o.trim().to_ascii_uppercase() == *want)
                     .unwrap_or(false);
                 if is_theirs {
-                    self.out.push_str(&adif_record_own_log(r));
+                    self.out.push_str(&adif_record_own_file(r));
                 }
             }
             ExportRule::Activation {
@@ -2950,17 +3021,17 @@ impl Export {
                     one.ota.their_ref.as_deref(),
                 );
                 if theirs.len() < 2 {
-                    self.out.push_str(&adif_record_own_log(&one));
+                    self.out.push_str(&adif_record_own_file(&one));
                     return;
                 }
                 for park in theirs {
                     one.ota.their_ref = Some(park);
-                    self.out.push_str(&adif_record_own_log(&one));
+                    self.out.push_str(&adif_record_own_file(&one));
                 }
             }
             ExportRule::Selected { ids } => {
                 if r.id.is_some_and(|id| ids.contains(&id)) {
-                    self.out.push_str(&adif_record_own_log(r));
+                    self.out.push_str(&adif_record_own_file(r));
                 }
             }
         }
@@ -3077,6 +3148,14 @@ impl Activations {
 /// ITU zones, continent and county. A corrected call takes them off with the call ([`edited`]).
 const OLD_CALL_PLACE: [&str; 4] = ["CQZ", "ITUZ", "CONT", "CNTY"];
 
+/// Whether a field of a contact's `extra` names an upload a service holds under the call a
+/// callsign correction replaces ([`edited`]): an imported `LOTW_QSL_SENT=Y` or `EQSL_QSL_SENT=Y`
+/// (with its `EQSL_QSLSDATE`), which the parse would read back as an upload the service holds, so
+/// the corrected contact would never be sent under its right call. They go with the stamps.
+fn busted_call_upload(name: &str) -> bool {
+    matches!(name, "LOTW_QSL_SENT" | "EQSL_QSL_SENT" | "EQSL_QSLSDATE")
+}
+
 /// The contact `old` corrected by an operator edit whose fields are `rec` — a busted call, a
 /// wrong band, a name. The sync-DERIVED state (confirmed / award_confirmed / credit / upload) is
 /// preserved from `old` so an edit can never fabricate a confirmation; the next reconcile
@@ -3123,8 +3202,9 @@ pub(crate) fn edited(old: &QsoRecord, mut rec: QsoRecord) -> QsoRecord {
         // upload.lotw = Accepted from it on the next load — quietly
         // undoing the clear above and excluding the corrected QSO
         // from the LoTW batch forever. It described the BUSTED
-        // call's upload; it goes with the stamps.
-        rec.extra.retain(|(k, _)| k != "LOTW_QSL_SENT");
+        // call's upload; it goes with the stamps. The same for an imported
+        // EQSL_QSL_SENT=Y and its date ([`busted_call_upload`]).
+        rec.extra.retain(|(k, _)| !busted_call_upload(k));
         // Call-derived identity re-derives from the NEW call: the
         // busted call's entity/state must not ride along. dxcc/state
         // stay empty until a lookup supplies them. The country is the
@@ -3228,7 +3308,7 @@ pub(crate) fn edited(old: &QsoRecord, mut rec: QsoRecord) -> QsoRecord {
             // The preservation must not undo the resurrection guard
             // above: the busted call's LOTW_QSL_SENT goes, whether
             // the extra set came from the payload or from `old`.
-            rec.extra.retain(|(k, _)| k != "LOTW_QSL_SENT");
+            rec.extra.retain(|(k, _)| !busted_call_upload(k));
         }
     }
     if call_changed {
@@ -3263,7 +3343,7 @@ pub(crate) fn edited(old: &QsoRecord, mut rec: QsoRecord) -> QsoRecord {
         }
     }
     // The same for a field a callbook lookup filled at log time ([`callbook::CALLBOOK_FILLED_FIELD`]),
-    // and for an IOTA reference taken from a log-time offer ([`offer::OFFER_HELD_FIELD`]).
+    // and for an IOTA reference Nexus filled at log time ([`offer::OFFER_HELD_FIELD`]).
     callbook::unmark_edited(old, &mut rec);
     offer::unmark_edited(old, &mut rec);
     // The same resurrection, for a park. A side's OTHER programme's reference rides
@@ -3590,9 +3670,16 @@ fn upload_field(name: &str, st: &Option<UploadStatus>) -> String {
 /// Miss an OUTBOUND site and the note is on someone else's server forever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audience {
-    /// The operator's own data — `log.adi`, the files they export and re-import, and the
-    /// integrity re-derivations that must match those bytes. Everything they typed.
+    /// The operator's own record as Nexus holds it — the store's own round trips, the edit
+    /// history, the integrity re-derivations of a row. Everything they typed, and what Nexus keeps
+    /// beside it for its own use.
     OwnLog,
+    /// The operator's own record as it LEAVES Nexus while staying theirs: `log.adi`, every file
+    /// export (the Logbook's, an operator's, an activation's, the selected rows) and the logging
+    /// programs Nexus hands a contact to (DXKeeper, HRD Logbook). [`Self::OwnLog`] less what is
+    /// Nexus's alone: the path it graded for a contact ([`path_stamp`]), the model's opinion,
+    /// which Nexus keeps in the operator's log for its own use and lets out nowhere.
+    OwnFile,
     /// Anything Nexus sends off the machine BY ITSELF: every logbook service (QRZ, ClubLog,
     /// eQSL, HRDLog.net, Cloudlog/Wavelog, LoTW) and the broadcast sinks. Private fields are
     /// withheld.
@@ -3607,30 +3694,26 @@ pub fn adif_record_own_log(r: &QsoRecord) -> String {
     adif_record_for(r, Audience::OwnLog)
 }
 
+/// The operator's own record for anything that leaves Nexus while staying theirs: `log.adi`,
+/// every file export, and the logging programs on their machine ([`Audience::OwnFile`]). Their
+/// private note and everything they typed, without the path Nexus graded.
+pub fn adif_record_own_file(r: &QsoRecord) -> String {
+    adif_record_for(r, Audience::OwnFile)
+}
+
 /// ★ The operator's own record for a logging program on their own machine (DXKeeper, HRD
 /// Logbook): [`adif_record_own_log`], private note included, but **never a grid for the distance
 /// and the map only** ([`counted_grid`]), nor its marks. Such a program counts the grid toward
 /// VUCC and its own totals, and can upload the contact itself (operator decision, 2026-10-27).
-/// For the same reason, **never an IOTA reference held back from uploads**
-/// ([`offer::withhold_iota`]), nor the marks naming it. Confirming it later in Nexus does not
-/// send it again: the program keeps the contact as it first got it.
+/// An IOTA reference Nexus filled at log time goes like any other (operator ruling, 2026-11-10).
 pub fn adif_record_own_logger(r: &QsoRecord) -> String {
-    let map_only = callbook::is_map_only_grid(r);
-    let held_iota = offer::withhold_iota(r);
-    if !map_only && !held_iota {
-        return adif_record_own_log(r);
+    if !callbook::is_map_only_grid(r) {
+        return adif_record_own_file(r);
     }
     let mut kept = r.clone();
-    if map_only {
-        kept.grid = None;
-        callbook::unmark_callbook_filled(&mut kept, "GRIDSQUARE");
-    }
-    if held_iota {
-        kept.ota.iota = None;
-        offer::unmark_offer_held(&mut kept, "IOTA");
-        callbook::unmark_callbook_filled(&mut kept, "IOTA");
-    }
-    adif_record_own_log(&kept)
+    kept.grid = None;
+    callbook::unmark_callbook_filled(&mut kept, "GRIDSQUARE");
+    adif_record_own_file(&kept)
 }
 
 /// One QSO as an ADIF record, **safe to send** — the private note is withheld.
@@ -3804,7 +3887,7 @@ fn adif_record_for(r: &QsoRecord, audience: Audience) -> String {
     // service gets it on one line. The operator's own log keeps it exactly as stored.
     if let Some(c) = &r.comment {
         match audience {
-            Audience::OwnLog => out.push_str(&field("COMMENT", c)),
+            Audience::OwnLog | Audience::OwnFile => out.push_str(&field("COMMENT", c)),
             Audience::Outbound => out.push_str(&field("COMMENT", &one_line(c))),
         }
     }
@@ -3813,7 +3896,7 @@ fn adif_record_for(r: &QsoRecord, audience: Audience) -> String {
     // `NOTES` is labelled "Private note" and must not leave the machine. It cannot arrive by
     // another door: the parser CONSUMES the tags it models (`f.remove("NOTES")`), so an
     // imported NOTES lands here and never in `extra`.
-    if let Some(n) = r.notes.as_ref().filter(|_| audience == Audience::OwnLog) {
+    if let Some(n) = r.notes.as_ref().filter(|_| audience != Audience::Outbound) {
         out.push_str(&field("NOTES", n));
     }
     if let Some(p) = r.tx_power {
@@ -3909,6 +3992,29 @@ fn adif_record_for(r: &QsoRecord, audience: Audience) -> String {
     out.push_str(&upload_field("APP_TEMPO_UL_QRZ", &r.upload.qrz));
     out.push_str(&upload_field("APP_TEMPO_UL_CLUBLOG", &r.upload.clublog));
     out.push_str(&upload_field("APP_TEMPO_UL_LONGWAVE", &r.upload.longwave));
+    // eQSL's upload again, in the fields every logger reads: `EQSL_QSL_SENT` "Y" ("uploaded to,
+    // and accepted by, the online service") and `EQSL_QSLSDATE`, the stamp's day, when eQSL took
+    // the contact or already held it. Never "N", which ADIF defines as "do not upload" and no
+    // stamp says. Each only where the record carries none of its own: one imported from another
+    // logger carries that logger's, written from `extra` below, and a field twice is undefined
+    // territory (the `MY_GRIDSQUARE` guard's reason). A mark with no date writes no date. Only on
+    // a copy that leaves Nexus: the operator's own copy ([`Audience::OwnLog`]) carries the stamp
+    // itself, and read back these would be fields of the record's own, so it would not round-trip.
+    if let Some(sent) = r.upload.eqsl.as_ref().filter(|s| {
+        audience != Audience::OwnLog
+            && matches!(
+                s.outcome,
+                UploadOutcome::Accepted | UploadOutcome::Duplicate
+            )
+    }) {
+        if extra_field(r, "EQSL_QSL_SENT").is_none() {
+            out.push_str(&field("EQSL_QSL_SENT", "Y"));
+            if sent.when_unix > 0 && extra_field(r, "EQSL_QSLSDATE").is_none() {
+                let (sy, smo, sd, ..) = datetime_utc(sent.when_unix as u64);
+                out.push_str(&field("EQSL_QSLSDATE", &format!("{sy:04}{smo:02}{sd:02}")));
+            }
+        }
+    }
     // Parks/Summits On The Air — standard ADIF so pota.app / the SOTA DB accept the
     // export. POTA (and WWFF) → SIG/SIG_INFO, each beside its dedicated field (*_POTA_REF,
     // *_WWFF_REF); SOTA → its dedicated *_SOTA_REF fields.
@@ -3919,16 +4025,14 @@ fn adif_record_for(r: &QsoRecord, audience: Audience) -> String {
         &r.ota.their_ref,
     ));
     // IOTA island-group reference — the standard ADIF `IOTA` field, so exports round-trip
-    // and upload cleanly (LoTW/QRZ/ClubLog all recognize it). One taken from a log-time offer that
-    // the operator has not touched since stays in their own log and is sent nowhere
-    // ([`offer::OFFER_HELD_FIELD`]).
+    // and upload cleanly (LoTW/QRZ/ClubLog all recognize it). One Nexus filled at log time from a
+    // spot or the callbook goes like one typed (operator ruling, 2026-11-10); its mark does not.
     if let Some(iota) = r
         .ota
         .iota
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|_| audience == Audience::OwnLog || !offer::withhold_iota(r))
     {
         out.push_str(&field("IOTA", iota));
     }
@@ -3972,6 +4076,10 @@ fn adif_record_for(r: &QsoRecord, audience: Audience) -> String {
                 || k == VIA_FIELD
                 || path_stamp::is_path_field(k))
         {
+            continue;
+        }
+        // The graded path leaves Nexus by no door: not in a file, not to a logging program.
+        if audience == Audience::OwnFile && path_stamp::is_path_field(k) {
             continue;
         }
         // Nor ever a history-only tag ([`history::HISTORY_ONLY_PREFIX`]), for any audience: only a
@@ -4806,6 +4914,10 @@ fn lotw_channel_fixup(text: &str, incoming: &mut [QsoRecord]) {
 /// without `EQSL_QSL_RCVD`: the spec sends that field (and `EQSL_QSLRDATE`) only "if we have
 /// stored the date this record was added", so an older card carries neither.
 ///
+/// The sender's message (`QSLMSG`, or `QSLMSG_INTL` with international characters) is renamed
+/// [`crate::eqsl::MESSAGE`] (`APP_NEXUS_EQSL_QSLMSG`): ADIF's `QSLMSG` is the message on the card the
+/// operator SENDS, and an export or a re-upload would pass the sender's words off as theirs.
+///
 /// Keyed on the FETCH SOURCE, as [`lotw_channel_fixup`] is, for the same reason: the same fields
 /// in another program's ADIF are that program's own, and [`crate::reconcile`]'s sent-mark merge is
 /// what a shared log's recovery from disk needs, so neither the parse nor the merge can do this.
@@ -4824,6 +4936,13 @@ fn eqsl_inbox_fixup(text: &str, incoming: &mut Vec<QsoRecord>) {
         // mark stays the card's own field.
         r.qsl_rcvd.eqsl = true;
         r.confirmed = r.qsl_rcvd.any();
+        let message = ["QSLMSG_INTL", "QSLMSG"]
+            .into_iter()
+            .filter_map(|name| extra_field(r, name))
+            .find(|m| !m.trim().is_empty())
+            .map(str::to_string);
+        r.extra.retain(|(k, _)| k != "QSLMSG" && k != "QSLMSG_INTL");
+        set_extra(r, crate::eqsl::MESSAGE, message);
     }
 }
 
@@ -5427,7 +5546,19 @@ fn record_from(mut f: std::collections::HashMap<String, String>) -> Option<QsoRe
                     detail: Some(UploadDetail::OperatorDeclared),
                 })
         }),
-        eqsl: take_upload(f, "APP_TEMPO_UL_EQSL"),
+        // The same for eQSL: `EQSL_QSL_SENT=Y` from another logger is an eQSL upload already
+        // made, so the catch-up and the "never uploaded to eQSL" diagnostic pass it by. Inspected
+        // too, never consumed: it stays in `extra`, its `EQSL_QSLSDATE` beside it, and both
+        // round-trip as that file wrote them (the writer adds none over them).
+        eqsl: take_upload(f, "APP_TEMPO_UL_EQSL").or_else(|| {
+            f.get("EQSL_QSL_SENT")
+                .is_some_and(|v| v.eq_ignore_ascii_case("Y"))
+                .then_some(UploadStatus {
+                    outcome: UploadOutcome::Accepted,
+                    when_unix: 0,
+                    detail: Some(UploadDetail::OperatorDeclared),
+                })
+        }),
         qrz: take_upload(f, "APP_TEMPO_UL_QRZ"),
         clublog: take_upload(f, "APP_TEMPO_UL_CLUBLOG"),
         longwave: take_upload(f, "APP_TEMPO_UL_LONGWAVE"),
@@ -5806,7 +5937,11 @@ fn write_sync(path: &Path, body: &[u8]) -> std::io::Result<()> {
 /// succeeded: this upgrades "the save happened" to "the save survives a power cut", and a
 /// filesystem that will not open a directory for sync (or Windows, which has no directory
 /// handle to sync at all) must not turn that upgrade into a failed save.
-fn sync_parent_dir(path: &Path) {
+///
+/// The small journals' writer (`crate::journal`) calls it after its rename too.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    #[cfg(test)]
+    dir_sync_seam::record(path);
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
@@ -5815,6 +5950,34 @@ fn sync_parent_dir(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// ⭐ **The test seam for [`sync_parent_dir`]**: every path it was asked to sync the folder
+/// of, on every platform, so a test can see that a writer asked for the folder's fsync after
+/// its rename. Global to the test binary; a test looks for a path under a folder of its own.
+#[cfg(test)]
+pub(crate) mod dir_sync_seam {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(path: &Path) {
+        SYNCED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.to_path_buf());
+    }
+
+    /// How many times the folder of `path` was asked to be synced for `path`.
+    pub(crate) fn count(path: &Path) -> usize {
+        SYNCED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|p| p.as_path() == path)
+            .count()
+    }
 }
 
 /// Proof-to-be that one append reached the disk: taken under the engine lock, redeemed with
@@ -12020,6 +12183,490 @@ mod tests {
         other.add(rec("W1AW", "20m", 1_700_000_000));
         other.merge_report(&third_party);
         assert!(other.records()[0].qsl_sent.sent);
+    }
+
+    /// ★ Import of eQSL's InBox, downloaded by hand at eqsl.cc, reads it as Sync eQSL does: a card
+    /// confirms the contact it pairs with, brings none of its sender's sent mark, and adds no
+    /// contact. Read as a log, a card timed by its sender missed its contact's second and came in
+    /// as a second contact carrying the sender's mark, and a card for a contact the log lacks came
+    /// in as a QSO the operator never logged.
+    #[test]
+    fn importing_an_eqsl_inbox_confirms_contacts_and_adds_none() {
+        let inbox = eqsl_inbox(&[inbox_card("W1AW", ""), inbox_card("K9ZZZ", "")]);
+        let mut lb = Logbook::new();
+        lb.add(rec("W1AW", "20m", 1_700_000_000));
+        let (added, skipped, merged) = lb.import_adif(&inbox);
+        assert_eq!(
+            (added.len(), skipped, merged, lb.records().len()),
+            (0, 1, 1, 1),
+            "{added:?}"
+        );
+        let r = &lb.records()[0];
+        assert!(
+            r.qsl_rcvd.eqsl && r.confirmed && !r.award_confirmed,
+            "{r:?}"
+        );
+        assert_eq!(r.qsl_sent, QslSent::default(), "the operator sent nothing");
+        assert_eq!(
+            lb.import_adif(&inbox),
+            (Vec::new(), 1, 0),
+            "the same file again changes nothing"
+        );
+
+        // Control: another program's ADIF holding the same rows is a log, and imports as one:
+        // each row a contact of that log, its sent mark that log's own.
+        let other = format!(
+            "Exported by another logger\n<PROGRAMID:6>Log4OM<EOH>\n{}{}",
+            inbox_card("W1AW", ""),
+            inbox_card("K9ZZZ", "")
+        );
+        let mut lb = Logbook::new();
+        lb.add(rec("W1AW", "20m", 1_700_000_000));
+        let (added, skipped, _) = lb.import_adif(&other);
+        assert_eq!((added.len(), skipped), (2, 0), "{added:?}");
+        assert!(added.iter().all(|r| r.qsl_sent.sent), "{added:?}");
+    }
+
+    /// "Import new only" of an InBox leaves every contact exactly as it is: it adds none, so it
+    /// writes nothing, and counts the cards that pair.
+    #[test]
+    fn importing_an_eqsl_inbox_new_only_changes_nothing() {
+        let inbox = eqsl_inbox(&[inbox_card("W1AW", ""), inbox_card("K9ZZZ", "")]);
+        let mut lb = Logbook::new();
+        lb.add(rec("W1AW", "20m", 1_700_000_000));
+        let before = lb.records()[0].clone();
+        assert_eq!(lb.import_adif_new_only(&inbox), (Vec::new(), 1, 0));
+        assert_eq!(lb.records().len(), 1);
+        assert_eq!(lb.records()[0], before);
+    }
+
+    /// ★ THE SENT MARK A CARD LEFT IS LISTED, AND NO OTHER ([`crate::eqsl::holds_card_sent_mark`]).
+    /// Until an InBox row stopped bringing its sender's mark, the merge took it whole onto each
+    /// contact a card matched that held no mark: read here as every InBox was read then, the same
+    /// rows under another program's header. Of six contacts on that log only W1AW is listed.
+    /// K1BUR's bureau mark and K1DAT's electronic one are the operator's, set in Nexus before the
+    /// cards came; K1NOC took the mark from a card eQSL holds no received date for, which
+    /// confirmed nothing then, so it holds no eQSL card; K1CRD's card came after the fix and
+    /// brought no mark; the operator cleared K1CLR's. W1AW's mark is exactly what the copy wrote,
+    /// by value, and the log as Nexus saves it reads back with the same one listed.
+    #[test]
+    fn only_the_sent_mark_an_eqsl_card_left_is_listed() {
+        use crate::eqsl::{holds_card_sent_mark, CARD_SENT_MARK};
+        let at = 1_700_000_000;
+        let calls = ["W1AW", "K1BUR", "K1NOC", "K1CRD", "K1DAT", "K1CLR"];
+        let mut lb = Logbook::new();
+        for call in calls {
+            lb.add(rec(call, "20m", at));
+        }
+        let index =
+            |lb: &Logbook, call: &str| lb.records().iter().position(|r| r.call == call).unwrap();
+        assert!(lb.mark_qsl_sent(index(&lb, "K1BUR"), Some(QslVia::Bureau), at));
+        assert!(lb.mark_qsl_sent(index(&lb, "K1DAT"), Some(QslVia::Electronic), at));
+        let (y, mo, d, h, mi, _) = datetime_utc(at);
+        let undated_card = format!(
+            "<CALL:5>K1NOC<QSO_DATE:8>{y:04}{mo:02}{d:02}<TIME_ON:4>{h:02}{mi:02}<BAND:3>20M\
+             <MODE:3>FT8<RST_SENT:3>-10<RST_RCVD:0><QSL_SENT:1>Y<QSL_SENT_VIA:1>E<EOR>\n"
+        );
+        let as_read_then = format!(
+            "<EOH>\n{}{}{undated_card}{}{}",
+            inbox_card("W1AW", ""),
+            inbox_card("K1BUR", ""),
+            inbox_card("K1DAT", ""),
+            inbox_card("K1CLR", ""),
+        );
+        lb.merge_report(&as_read_then);
+        lb.merge_report(&eqsl_inbox(&[inbox_card("K1CRD", "")]));
+        assert!(lb.mark_qsl_sent(index(&lb, "K1CLR"), None, at + 60));
+        let mark = |sent, via, date_unix, cleared_unix| QslSent {
+            sent,
+            via,
+            date_unix,
+            cleared_unix,
+        };
+        let held = calls.map(|call| {
+            let r = &lb.records()[index(&lb, call)];
+            (r.qsl_rcvd.eqsl, r.qsl_sent)
+        });
+        assert_eq!(
+            held,
+            [
+                (true, CARD_SENT_MARK),
+                (true, mark(true, Some(QslVia::Bureau), Some(at), None)),
+                (false, CARD_SENT_MARK),
+                (true, QslSent::default()),
+                (true, mark(true, Some(QslVia::Electronic), Some(at), None)),
+                (true, mark(false, None, None, Some(at + 60))),
+            ],
+            "premise: each contact's eQSL card and sent mark, the copy's as it wrote it"
+        );
+        let listed = |records: &[QsoRecord]| -> Vec<String> {
+            records
+                .iter()
+                .filter(|r| holds_card_sent_mark(r))
+                .map(|r| r.call.clone())
+                .collect()
+        };
+        let now: Vec<QsoRecord> = lb.records().iter().map(|r| QsoRecord::clone(r)).collect();
+        assert_eq!(listed(&now), ["W1AW"]);
+        assert_eq!(
+            listed(&parse_adif(&lb.adif())),
+            ["W1AW"],
+            "and so from the log as Nexus saves it"
+        );
+    }
+
+    /// One extra field of `r`, owned: what the eQSL upload-mark tests compare.
+    fn extra_of(r: &QsoRecord, name: &str) -> Option<String> {
+        extra_field(r, name).map(str::to_string)
+    }
+
+    /// ★ An export says which contacts went to eQSL, in the fields every logger reads:
+    /// `EQSL_QSL_SENT` "Y" and `EQSL_QSLSDATE`, the day of the upload eQSL took or already held.
+    /// Never "N", which ADIF defines as "do not upload": a contact never sent, refused, or not yet
+    /// answered says nothing. A contact carrying its own (imported from another logger) writes
+    /// each once, as it carries them, and a mark with no date writes no date. Both the operator's
+    /// file copy (`log.adi`, the exports) and the one sent to a service; never the operator's own
+    /// copy, which holds the stamp itself (`a_records_own_copy_round_trips_with_its_eqsl_stamp`).
+    #[test]
+    fn an_export_says_which_contacts_went_to_eqsl() {
+        let stamp = |outcome, when_unix, detail| {
+            Some(UploadStatus {
+                outcome,
+                when_unix,
+                detail,
+            })
+        };
+        let (y, mo, d, ..) = datetime_utc(1_700_100_000);
+        let day = format!("{y:04}{mo:02}{d:02}");
+        // What one contact's export says of eQSL: each field's count, and its value read back.
+        let said = |upload: Option<UploadStatus>, own: &[(&str, &str)]| {
+            let mut r = rec("W1AW", "20m", 1_700_000_000);
+            r.upload.eqsl = upload;
+            r.extra = own
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            [adif_record_own_file(&r), adif_record(&r)].map(|out| {
+                let back = &parse_adif(&out)[0];
+                (
+                    out.matches("<EQSL_QSL_SENT:").count(),
+                    extra_of(back, "EQSL_QSL_SENT"),
+                    out.matches("<EQSL_QSLSDATE:").count(),
+                    extra_of(back, "EQSL_QSLSDATE"),
+                )
+            })
+        };
+        let sent = (1, Some("Y".to_string()), 1, Some(day.clone()));
+        for outcome in [UploadOutcome::Accepted, UploadOutcome::Duplicate] {
+            assert_eq!(
+                said(stamp(outcome, 1_700_100_000, None), &[]),
+                [sent.clone(), sent.clone()],
+                "{outcome:?}"
+            );
+        }
+        let nothing = (0, None, 0, None);
+        for upload in [
+            None,
+            stamp(
+                UploadOutcome::Rejected,
+                1_700_100_000,
+                Some(UploadDetail::RecordRefused),
+            ),
+            stamp(
+                UploadOutcome::AuthFail,
+                1_700_100_000,
+                Some(UploadDetail::Credentials),
+            ),
+            stamp(UploadOutcome::Pending, 1_700_100_000, None),
+        ] {
+            assert_eq!(
+                said(upload.clone(), &[]),
+                [nothing.clone(), nothing.clone()],
+                "{upload:?}"
+            );
+        }
+        let undated = (1, Some("Y".to_string()), 0, None);
+        assert_eq!(
+            said(
+                stamp(
+                    UploadOutcome::Accepted,
+                    0,
+                    Some(UploadDetail::OperatorDeclared)
+                ),
+                &[]
+            ),
+            [undated.clone(), undated]
+        );
+        let own = (1, Some("Y".to_string()), 1, Some("20200101".to_string()));
+        assert_eq!(
+            said(
+                stamp(UploadOutcome::Accepted, 1_700_100_000, None),
+                &[("EQSL_QSLSDATE", "20200101"), ("EQSL_QSL_SENT", "Y")]
+            ),
+            [own.clone(), own.clone()]
+        );
+        // A date of its own and no mark: the mark is written, the date only once, its own.
+        assert_eq!(
+            said(
+                stamp(UploadOutcome::Accepted, 1_700_100_000, None),
+                &[("EQSL_QSLSDATE", "20200101")]
+            ),
+            [own.clone(), own]
+        );
+    }
+
+    /// ★ The operator's own copy of a record ([`Audience::OwnLog`]: the store's round trips and the
+    /// edit history's snapshots) carries Nexus's eQSL stamp alone, never the `EQSL_QSL_SENT` and
+    /// `EQSL_QSLSDATE` an export derives from it: read back, they would be fields of the record's
+    /// own, and the record would not be the one it was. A record with an accepted eQSL stamp reads
+    /// back from its own copy exactly as it was.
+    #[test]
+    fn a_records_own_copy_round_trips_with_its_eqsl_stamp() {
+        let mut r = rec("W1AW", "20m", 1_700_000_000);
+        r.upload.eqsl = Some(UploadStatus {
+            outcome: UploadOutcome::Accepted,
+            when_unix: 1_700_100_000,
+            detail: None,
+        });
+        let own = adif_record_own_log(&r);
+        assert!(!own.contains("<EQSL_QSL_SENT:"), "{own}");
+        let back = parse_adif(&(adif_header() + &own))[0].clone();
+        assert_eq!(back.extra, r.extra);
+        assert_eq!(back.upload.eqsl, r.upload.eqsl);
+    }
+
+    /// ★ Another logger's file saying a contact went to eQSL (`EQSL_QSL_SENT` "Y") reads as an
+    /// upload already made, as `LOTW_QSL_SENT` does for LoTW: the catch-up and the "never uploaded
+    /// to eQSL" diagnostic pass it by, so moving a log from another program does not send it to
+    /// eQSL again. Its "N" ("do not upload") and a contact with no mark are owed, as before. The
+    /// fields stay as that file wrote them and round-trip once each, and the mark is no upload
+    /// Nexus made, so it dates no last eQSL upload.
+    #[test]
+    fn another_loggers_eqsl_sent_mark_reads_as_an_upload_made() {
+        let file = "<EOH>\n\
+            <CALL:5>W1ABC<BAND:3>20m<MODE:3>FT8<QSO_DATE:8>20240101<TIME_ON:6>120000\
+            <EQSL_QSL_SENT:1>Y<EQSL_QSLSDATE:8>20240102<EOR>\n\
+            <CALL:5>W1XYZ<BAND:3>20m<MODE:3>FT8<QSO_DATE:8>20240101<TIME_ON:6>130000\
+            <EQSL_QSL_SENT:1>N<EOR>\n\
+            <CALL:5>K1DEF<BAND:3>20m<MODE:3>FT8<QSO_DATE:8>20240101<TIME_ON:6>140000<EOR>\n";
+        let declared = Some(UploadStatus {
+            outcome: UploadOutcome::Accepted,
+            when_unix: 0,
+            detail: Some(UploadDetail::OperatorDeclared),
+        });
+        let eqsl = |lb: &Logbook| -> Vec<Option<UploadStatus>> {
+            lb.records().iter().map(|r| r.upload.eqsl.clone()).collect()
+        };
+        let mut lb = Logbook::new();
+        lb.import_adif(file);
+        assert_eq!(eqsl(&lb), [declared.clone(), None, None]);
+        assert_eq!(lb.upload_health().eqsl.last_success_unix, None);
+        let out = lb.adif();
+        assert_eq!(
+            (
+                out.matches("<EQSL_QSL_SENT:1>Y").count(),
+                out.matches("<EQSL_QSL_SENT:1>N").count(),
+                out.matches("<EQSL_QSLSDATE:").count(),
+                out.matches("<EQSL_QSLSDATE:8>20240102").count()
+            ),
+            (1, 1, 1, 1),
+            "{out}"
+        );
+        let mut again = Logbook::new();
+        again.import_adif(&out);
+        assert_eq!(eqsl(&again), [declared, None, None]);
+        assert_eq!(again.adif(), out, "and it round-trips as it was");
+    }
+
+    /// ★ A callsign correction takes an imported `EQSL_QSL_SENT` "Y" and its date with the upload
+    /// stamps it clears, as it takes `LOTW_QSL_SENT`: left in the record, the next read of its ADIF
+    /// would mark the corrected contact uploaded to eQSL again, and it would never be sent under
+    /// its right call. Whether the edit carries the record's fields or none.
+    #[test]
+    fn a_call_correction_takes_an_imported_eqsl_sent_mark_with_it() {
+        for carried in [true, false] {
+            let mut lb = Logbook::new();
+            lb.import_adif(
+                "<EOH>\n<CALL:4>W1AX<QSO_DATE:8>20260101<TIME_ON:6>120000<BAND:3>20m<MODE:3>FT8\
+                 <EQSL_QSL_SENT:1>Y<EQSL_QSLSDATE:8>20260102<EOR>\n",
+            );
+            assert!(
+                lb.records()[0].upload.eqsl.is_some(),
+                "premise: imported as sent"
+            );
+            let mut fixed = lb.records()[0].as_ref().clone();
+            fixed.call = "W1AW".into();
+            if !carried {
+                fixed.extra = Vec::new();
+            }
+            assert!(lb.update_record(0, fixed));
+            let back = parse_adif(&(adif_header() + &adif_record_own_log(&lb.records()[0])));
+            assert_eq!(
+                (
+                    lb.records()[0].upload.eqsl.clone(),
+                    back[0].upload.eqsl.clone(),
+                    extra_of(&back[0], "EQSL_QSLSDATE")
+                ),
+                (None, None, None),
+                "the edit carried the record's fields: {carried}"
+            );
+        }
+    }
+
+    /// The sender's message and grid a card brings to the contact it confirms, as the log keeps them.
+    fn message_and_grid(r: &QsoRecord) -> (Option<String>, Option<String>) {
+        (
+            extra_field(r, "APP_NEXUS_EQSL_QSLMSG").map(str::to_string),
+            r.grid.clone(),
+        )
+    }
+
+    /// ★ A card brings the sender's message and, to a contact with none, the sender's grid: kept
+    /// in the contact's own fields, under ADIF's names, and written out with it. A grid that is no
+    /// Maidenhead locator fills nothing.
+    #[test]
+    fn an_eqsl_card_brings_its_message_and_grid() {
+        let inbox = eqsl_inbox(&[
+            inbox_card("W1AW", "<QSLMSG:10>TNX QSO 73<GRIDSQUARE:6>FN31pr"),
+            inbox_card("K2XYZ", "<GRIDSQUARE:4>JJJJ"),
+        ]);
+        let mut lb = Logbook::new();
+        for call in ["W1AW", "K2XYZ"] {
+            let mut r = rec(call, "20m", 1_700_000_000);
+            r.grid = None;
+            lb.add(r);
+        }
+        lb.merge_report(&inbox);
+        assert_eq!(
+            message_and_grid(&lb.records()[0]),
+            (Some("TNX QSO 73".into()), Some("FN31pr".into()))
+        );
+        assert_eq!(message_and_grid(&lb.records()[1]), (None, None));
+        let out = adif_record(&lb.records()[0]);
+        for field in [
+            "<APP_NEXUS_EQSL_QSLMSG:10>TNX QSO 73",
+            "<GRIDSQUARE:6>FN31pr",
+        ] {
+            assert!(out.contains(field), "{field} in {out}");
+        }
+        assert_eq!(
+            message_and_grid(&report_rows(&inbox)[0]).0,
+            message_and_grid(&lb.records()[0]).0,
+            "Check confirmations reads the rows the merge reads"
+        );
+    }
+
+    /// ★ The sender's message never becomes the operator's own. eQSL sends it as `QSLMSG`, or as
+    /// `QSLMSG_INTL` when it has international characters, and ADIF gives `QSLMSG` to "a message
+    /// for the contacted station's operator": the operator's message for the card THEY send. Kept
+    /// under that name, an export would hand it to every logger as the operator's words, and a
+    /// re-upload would print it on the operator's own eQSL. It is kept as eQSL's own field
+    /// ([`crate::eqsl::MESSAGE`]). Another program's `QSLMSG` stays its own.
+    #[test]
+    fn the_senders_message_never_becomes_the_operators_qslmsg() {
+        let intl = "Grüße aus Köln, 73";
+        let inbox = eqsl_inbox(&[inbox_card(
+            "W1AW",
+            &format!("<QSLMSG_INTL:{}>{intl}", intl.len()),
+        )]);
+        let row = &report_rows(&inbox)[0];
+        assert_eq!(
+            (
+                extra_field(row, "APP_NEXUS_EQSL_QSLMSG"),
+                extra_field(row, "QSLMSG"),
+                extra_field(row, "QSLMSG_INTL")
+            ),
+            (Some(intl), None, None)
+        );
+        let mut lb = Logbook::new();
+        lb.add(rec("W1AW", "20m", 1_700_000_000));
+        lb.merge_report(&inbox);
+        let out = adif_record(&lb.records()[0]);
+        assert!(
+            !out.contains("<QSLMSG:") && !out.contains("<QSLMSG_INTL:"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("<APP_NEXUS_EQSL_QSLMSG:{}>{intl}", intl.len())),
+            "{out}"
+        );
+
+        // Control: in a file that is not eQSL's InBox, `QSLMSG` is that file's own message.
+        let third_party = format!("<EOH>\n{}", inbox_card("W1AW", "<QSLMSG:3>TNX"));
+        let row = &report_rows(&third_party)[0];
+        assert_eq!(
+            (
+                extra_field(row, "QSLMSG"),
+                extra_field(row, "APP_NEXUS_EQSL_QSLMSG")
+            ),
+            (Some("TNX"), None)
+        );
+    }
+
+    /// ★ What a card brings is set where the contact has none, and what the contact holds stays:
+    /// a later card, or the same InBox read again, never rewrites the message or a grid the
+    /// contact has.
+    #[test]
+    fn a_later_card_rewrites_no_message_or_grid() {
+        let (y, mo, d, _, _, _) = datetime_utc(1_700_000_000);
+        let date = format!("{y:04}{mo:02}{d:02}");
+        let first = eqsl_inbox(&[inbox_card("W1AW", "<QSLMSG:5>FIRST<GRIDSQUARE:4>FN31")]);
+        let (_, _, _, h2, mi2, _) = datetime_utc(1_700_000_060);
+        let later = eqsl_inbox(&[format!(
+            "<CALL:4>W1AW<QSO_DATE:8>{date}<TIME_ON:4>{h2:02}{mi2:02}<BAND:3>20M<MODE:3>FT8\
+             <QSL_SENT:1>Y<QSL_SENT_VIA:1>E<QSLMSG:5>LATER<GRIDSQUARE:4>JN58\
+             <EQSL_QSL_RCVD:1>Y<EQSL_QSLRDATE:8>20991231<EOR>\n"
+        )]);
+        let mut lb = Logbook::new();
+        let mut held = rec("W1AW", "20m", 1_700_000_000);
+        held.grid = None;
+        lb.add(held);
+        lb.merge_report(&first);
+        let kept = (Some("FIRST".to_string()), Some("FN31".to_string()));
+        assert_eq!(message_and_grid(&lb.records()[0]), kept, "premise");
+        lb.merge_report(&later);
+        assert_eq!(message_and_grid(&lb.records()[0]), kept);
+    }
+
+    /// ★ A callsign correction takes what a card said of itself with the confirmation it strips:
+    /// the card was matched to the busted call, and its facts, left behind, would stand in for the
+    /// right call's own card, which a merge sets only where the contact has none. Whether the edit
+    /// carries the record's fields or none.
+    #[test]
+    fn a_call_correction_takes_the_cards_facts_with_its_confirmation() {
+        let facts: Vec<(String, String)> = [
+            ("APP_EQSL_AG", "Y"),
+            ("APP_NEXUS_EQSL_QSLMSG", "WRONG CALL"),
+            ("APP_OTHERLOG_KEEP", "kept"),
+            ("EQSL_QSLRDATE", "20231115"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        for carried in [true, false] {
+            let mut busted = rec("W1AX", "20m", 1_700_000_000);
+            busted.qsl_rcvd.eqsl = true;
+            busted.confirmed = true;
+            busted.extra = facts.clone();
+            let mut lb = Logbook::new();
+            lb.add(busted);
+            let mut fixed = lb.records()[0].as_ref().clone();
+            fixed.call = "W1AW".into();
+            if !carried {
+                fixed.extra = Vec::new();
+            }
+            assert!(lb.update_record(0, fixed));
+            assert_eq!(
+                lb.records()[0].extra,
+                [("APP_OTHERLOG_KEEP".to_string(), "kept".to_string())],
+                "the edit carried the record's fields: {carried}"
+            );
+            lb.merge_report(&eqsl_inbox(&[inbox_card("W1AW", "<QSLMSG:5>RIGHT")]));
+            assert_eq!(
+                extra_field(&lb.records()[0], "APP_NEXUS_EQSL_QSLMSG"),
+                Some("RIGHT")
+            );
+        }
     }
 
     /// ★ A card from an Authenticity-Guaranteed eQSL member keeps that mark (`APP_EQSL_AG:Y`) on
