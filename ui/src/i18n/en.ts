@@ -13871,7 +13871,7 @@ export const EN = {
     'Enabled once a station has been received with an FSK ID',
   'sstv.tx.overlay.add.label': '+ Text',
   'sstv.tx.inset.choose': 'Add received picture',
-  'sstv.tx.inset.latest': 'Latest: {picture}',
+  'sstv.tx.inset.latest': 'Latest: {{picture}}',
   'sstv.tx.inset.size': 'Inset size',
   'sstv.tx.inset.remove': 'Remove received picture',
   'sstv.tx.inset.failed': 'Could not load that received picture',
