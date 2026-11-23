@@ -4,6 +4,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chrome } from '../../remote/test/browser-runtime.mjs'
+import { FHD, FLOOR_125, metrics, offMatrix } from './sizes.mjs'
 
 const ui = join(dirname(fileURLToPath(import.meta.url)), '..')
 const dist = resolve(ui, 'dist')
@@ -105,8 +106,9 @@ try {
   }
   const output = join(ui, '..', 'target', 'observer-probe')
   await mkdir(output, { recursive: true })
-  for (const [width,height] of [[375,812], [768,1024], [1024,768], [1920,1080]]) {
-    await call('Emulation.setDeviceMetricsOverride', { width,height,deviceScaleFactor:1,mobile:width<600 })
+  for (const size of [offMatrix(375, 812), offMatrix(768, 1024), FLOOR_125, FHD]) {
+    const { width, height, deviceScaleFactor } = metrics(size)
+    await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: width < 600 })
     for (const panel of ['pota', 'needed', 'conditions', ...monitorPanels]) {
       await evaluate(`(() => { try { localStorage.clear(); sessionStorage.clear() } catch {} })()`)
       await call('Page.navigate', { url:`http://127.0.0.1:${server.address().port}${panel === 'pota' ? '/' : `/panels/${panel}`}` })

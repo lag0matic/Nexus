@@ -488,7 +488,7 @@ function markerSites(): string[] {
       const cls = /className=(?:"([^"]*)"|\{`([^`]*)`\})/.exec(tag)
       const comps = [...code.slice(0, at).matchAll(/^(?:export\s+)?(?:default\s+)?(?:function\s+([A-Z]\w*)|const\s+([A-Z]\w*)\s*=)/gm)]
       const last = comps[comps.length - 1]
-      out.push(`${relative(SRC, p).replaceAll('\\', '/')} ${last?.[1] ?? last?.[2] ?? '?'} <${element} class="${cls?.[1] ?? cls?.[2] ?? ''}"> = ${m[1] ?? '(none)'}`)
+      out.push(`${relative(SRC, p).replace(/\\/g, '/')} ${last?.[1] ?? last?.[2] ?? '?'} <${element} class="${cls?.[1] ?? cls?.[2] ?? ''}"> = ${m[1] ?? '(none)'}`)
     }
   }
   return out.sort()

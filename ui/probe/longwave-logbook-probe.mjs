@@ -4,6 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chrome } from '../../remote/test/browser-runtime.mjs'
+import { FHD, FLOOR_125, metrics } from './sizes.mjs'
 
 const ui = join(dirname(fileURLToPath(import.meta.url)), '..')
 const server = await createServer({ root: ui, configFile: join(ui, 'vite.config.ts'), logLevel: 'warn', server: { host: '127.0.0.1', port: 0 } })
@@ -35,9 +36,10 @@ try {
     await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', clickCount: count })
     await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', clickCount: count })
   }
-  for (const [width, height] of [[1024, 768], [1920, 1080]]) {
+  for (const size of [FLOOR_125, FHD]) {
+    const { width, height } = metrics(size)
     errors.length = 0
-    await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+    await call('Emulation.setDeviceMetricsOverride', metrics(size))
     await call('Page.navigate', { url: `http://127.0.0.1:${server.httpServer.address().port}/probe/longwave-logbook.html` })
     await wait(`document.querySelector('.logbook-row:not(.head):not(.placeholder)')`)
     await click(`[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='Sync Longwave')`)

@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chrome } from '../../remote/test/browser-runtime.mjs'
+import { FHD, FLOOR_125, metrics } from './sizes.mjs'
 
 const ui = join(dirname(fileURLToPath(import.meta.url)), '..')
 const server = await createServer({ root: ui, configFile: join(ui, 'vite.config.ts'),
@@ -22,8 +23,9 @@ try {
     return result.result.value
   }
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
-  for (const [width, height] of [[1024, 768], [1920, 1080]]) {
-    await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+  for (const size of [FLOOR_125, FHD]) {
+    const { width, height } = metrics(size)
+    await call('Emulation.setDeviceMetricsOverride', metrics(size))
     await call('Page.navigate', { url: `${origin}/probe/longwave.html` })
     let ready = false
     for (let i = 0; i < 200; i++) {

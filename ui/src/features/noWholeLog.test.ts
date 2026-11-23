@@ -23,6 +23,7 @@ const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 const WHOLE_LOG_API = new Set(['getLog', 'getLogDelta', 'LogDelta'])
 const WHOLE_LOG_COMMANDS = new Set(['get_log', 'get_log_delta'])
+const sourcePath = (path: string) => relative(SRC, path).replace(/\\/g, '/')
 
 /** How `file` (a path under src) reaches the whole log, one line per finding. */
 export function wholeLogReads(file: string, source: string): string[] {
@@ -31,7 +32,7 @@ export function wholeLogReads(file: string, source: string): string[] {
   const at = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
   /** The module a relative specifier names, as a path under src without its extension. */
   const target = (spec: string) =>
-    spec.startsWith('.') ? relative(SRC, resolve(SRC, dirname(file), spec)).replace(/\.(tsx?|js)$/, '') : spec
+    spec.startsWith('.') ? sourcePath(resolve(SRC, dirname(file), spec)).replace(/\.(tsx?|js)$/, '') : spec
   const apiNamespaces = new Set<string>()
 
   const visit = (node: ts.Node): void => {
@@ -79,7 +80,7 @@ function modules(dir: string): string[] {
       if (name === 'node_modules' || name === '__fixtures__') continue
       out.push(...modules(path))
     } else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) && !name.endsWith('.d.ts') && name !== 'test-setup.ts') {
-      out.push(relative(SRC, path))
+      out.push(sourcePath(path))
     }
   }
   return out
