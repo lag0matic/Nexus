@@ -32297,6 +32297,10 @@ button.sat-chip:disabled {
   color: var(--text-faint);
   font-size: var(--fs-body);
 }
+.sstv-inset-picker {
+  max-width: 100%;
+  min-width: 0;
+}
 .sstv-ov-presets button {
   padding: 2px 10px;
   border: 1px solid var(--border);

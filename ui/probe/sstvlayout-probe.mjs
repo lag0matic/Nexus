@@ -299,6 +299,70 @@ async function run([cls, W, H, scale, D = 1], lang, plant = null) {
     // Check 6, as the operator first sees the pane: ticked, before a picture or an alert grows the composer or the bar.
     m.metersWhole = await evaluate(METERS_WHOLE)
     m.dropped = await evaluate(DROP)
+    if (!plant && m.dropped) {
+      m.inset = await evaluate(`(async () => {
+        const fixture = document.createElement('canvas')
+        fixture.width = 80; fixture.height = 60
+        const ctx = fixture.getContext('2d')
+        ctx.fillStyle = '#f20'; ctx.fillRect(0, 0, 80, 60)
+        const path = fixture.toDataURL()
+        window.__TAURI__ = { ...window.__TAURI__, core: { ...window.__TAURI__?.core, convertFileSrc: p => p } }
+        window.__sstvOver = { gallery: [{ path, mode: 'Robot 36', finishedUtc: '2026-08-16T12:00:00Z', freqMhz: 14.23, lines: 240 }] }
+        const wait = async (selector) => {
+          for (let i = 0; i < 50; i++) {
+            const node = document.querySelector(selector)
+            if (node) return node
+            await new Promise(r => setTimeout(r, 100))
+          }
+          throw new Error('Missing ' + selector)
+        }
+        const picker = await wait('.sstv-inset-picker')
+        picker.value = path
+        picker.dispatchEvent(new Event('change', { bubbles: true }))
+        await wait('.sstv-ov-outline')
+        const canvas = document.querySelector('.sstv-tx-preview')
+        const pixels = canvas.getContext('2d')
+        const redAt = (x, y) => {
+          const [r, g, b] = pixels.getImageData(x, y, 1, 1).data
+          return r === 255 && g === 34 && b === 0
+        }
+        const x = Math.floor(canvas.width * 0.90), y = Math.floor(canvas.height * 0.78)
+        if (!redAt(x, y)) return 'latest reception not painted at lower right'
+        if (redAt(20, 20)) return 'background was replaced'
+        const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+        const point = () => {
+          const r = canvas.getBoundingClientRect()
+          const clientX = r.left + x * r.width / canvas.width, clientY = r.top + y * r.height / canvas.height
+          return document.elementFromPoint(clientX, clientY) === canvas
+            ? { x: clientX, y: clientY, dx: r.width * 0.38, px: x, py: y } : null
+        }
+        for (const block of ['center', 'start', 'end']) {
+          canvas.scrollIntoView({ block })
+          await frame()
+          if (point()) return point()
+        }
+        const shell = canvas.closest('main.sstv-view')
+        for (let y = 0; y <= shell.scrollHeight - shell.clientHeight; y += 20) {
+          shell.scrollTop = y; await frame()
+          if (point()) return point()
+        }
+        return 'inset not reachable above the sticky transmit bar'
+      })()`)
+      if (typeof m.inset === 'object') {
+        const { x, y, dx, px, py } = m.inset
+        await call('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, x, y })
+        await call('Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'left', buttons: 1, x: x - dx, y })
+        await call('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, clickCount: 1, x: x - dx, y })
+        m.inset = await evaluate(`(async () => {
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const canvas = document.querySelector('.sstv-tx-preview')
+          const ctx = canvas.getContext('2d')
+          const redAt = x => [...ctx.getImageData(x, ${py}, 1, 1).data].slice(0, 3).join() === '255,34,0'
+          return !redAt(${px}) && redAt(${px} - Math.round(canvas.width * 0.38))
+            ? 'passed' : 'drag did not move inset pixels (old=' + redAt(${px}) + ', moved=' + redAt(${px} - Math.round(canvas.width * 0.38)) + ')'
+        })()`)
+      }
+    }
     after.push(['a picture loaded, with its warning', await settle()])
     for (const [what, now] of after) for (const k of ['stopTx', 'stop']) if (now?.[k] !== base?.[k]) m.moved.push(`${k === 'stop' ? 'Stop' : 'Stop TX'} moved after ${what} (${base?.[k]} → ${now?.[k]})`)
     m.order = await evaluate(ORDER)
@@ -340,6 +404,7 @@ function reds(name, m) {
   if (m.gone !== undefined) return [`${name}: the SSTV screen went away after the meters pane was ticked: ${JSON.stringify(m.gone)}`]
   if (m.metersVia === 'none' || !m.meters) out.push(`${name}: the large meters pane could not be ticked (${m.metersVia})`)
   if (!m.dropped) out.push(`${name}: the picture never loaded into the composer`)
+  if (m.inset && m.inset !== 'passed') out.push(`${name}: ${m.inset}`)
   for (const r of m.moved) out.push(`${name}: ${r}`)
   for (const r of m.order.out) out.push(`${name}: ${r}`)
   if (m.reach.page > 0) out.push(`${name}: the page scrolls ${m.reach.page} px`)

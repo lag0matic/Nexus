@@ -592,7 +592,7 @@ describe('#479: the composer at the bottom, the meters pane, Open folder', () =>
     const w = window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc: (p: string) => string } }
     w.__TAURI_INTERNALS__ = { convertFileSrc: (p: string) => `asset://localhost${p}` }
     const realFetch = globalThis.fetch
-    globalThis.fetch = vi.fn(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) })) as unknown as typeof fetch
+    globalThis.fetch = vi.fn(async () => new Response(new ArrayBuffer(8)))
     // jsdom loads no picture: the decoder answers "nothing decoded", so the load settles on its notice, which
     // stands in the composer too and is as worth seeing.
     const g = globalThis as { createImageBitmap?: unknown }

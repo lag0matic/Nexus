@@ -7,6 +7,7 @@
 // readings, callsigns, FSK IDs and the picture's own painted text are invariant tokens and
 // stay in the code.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { X } from 'lucide-react'
 import { confirmDialog } from '../confirm'
 import type { AppSnapshot, BandChannel, SstvGalleryEntry, SstvHealth, SstvState } from '../types'
 import { Waterfall } from './Waterfall'
@@ -40,6 +41,7 @@ import {
   type CropCentre,
 } from '../sstvCrop'
 import { halvingChain } from '../sstvResample'
+import { INSET_SELECTION, insetRect, moveInset, type SstvInset } from '../sstvInset'
 import { drawIdPlate, normalizeCall } from '../sstvIdOverlay'
 import {
   OVERLAY_COLORS,
@@ -295,7 +297,7 @@ export function assetUrl(path: string): string | null {
  * 54-byte header, 24 bpp, BI_RGB, bottom-up BGR rows padded to 4 bytes) onto a
  * canvas — the fallback when the webview's <img> can't decode BMP. Tolerates a
  * top-down (negative height) variant; anything else is silently skipped. */
-function drawBmp(canvas: HTMLCanvasElement | null, buf: ArrayBuffer): void {
+function drawBmp(canvas: HTMLCanvasElement | null, buf: ArrayBuffer): boolean | undefined {
   if (!canvas || buf.byteLength < 54) return
   const v = new DataView(buf)
   if (v.getUint16(0, false) !== 0x424d) return // "BM"
@@ -324,7 +326,10 @@ function drawBmp(canvas: HTMLCanvasElement | null, buf: ArrayBuffer): void {
   }
   canvas.width = w
   canvas.height = h
-  canvas.getContext('2d')?.putImageData(img, 0, 0)
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return false
+  ctx.putImageData(img, 0, 0)
+  return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,12 +1031,18 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
   /** Gallery → composer: fetch the received file over the asset protocol (the bridge
    *  the BMP fallback already proved) and run it through the ORDINARY loadImage path,
    *  so sniffing, orientation and the ident treat it like any dropped file. */
-  const editAndResend = async (g: SstvGalleryEntry) => {
+  const receivedBytes = async (g: SstvGalleryEntry) => {
     const driving = drivesAnotherStation()
     const src = assetUrl(g.path)
-    if (!src && !driving) return
+    if (driving) return stationPictureBytes(g.path)
+    if (!src) throw new Error()
+    const response = await fetch(src)
+    if (!response.ok) throw new Error()
+    return response.arrayBuffer()
+  }
+  const editAndResend = async (g: SstvGalleryEntry) => {
     await withErrorToast(async () => {
-      const buf = driving ? await stationPictureBytes(g.path) : await (await fetch(src!)).arrayBuffer()
+      const buf = await receivedBytes(g)
       // A FILE NAME is never built from a translated word (the batch-8 ruling).
       const name = g.path.split(/[\\/]/).pop() ?? 'received-image'
       await loadImage(new File([buf], name))
@@ -1206,6 +1217,11 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
     ctx.imageSmoothingEnabled = true
     ctx.clearRect(0, 0, m.width, m.height)
     ctx.drawImage(cur, sx, sy, sw, sh, 0, 0, m.width, m.height)
+    const inset = insetRef.current
+    if (inset) {
+      const r = insetRect(inset, m.width, m.height)
+      ctx.drawImage(inset.img, r.x, r.y, r.w, r.h)
+    }
     // Operator text overlays — BEFORE the plate, so the ident always draws over them:
     // an overlay can cover artwork (the operator's call), never the identification.
     drawOverlays(ctx, m.width, m.height, overlaysRef.current)
@@ -1364,6 +1380,39 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
   const [selectedOv, setSelectedOv] = useState<string | null>(null)
   const selectedOvRef = useRef<string | null>(null)
   selectedOvRef.current = selectedOv
+  const [inset, setInset] = useState<SstvInset | null>(null)
+  const insetRef = useRef<SstvInset | null>(null)
+  const insetLoad = useRef(0)
+  useEffect(() => () => { insetLoad.current++ }, [])
+  const commitInset = (next: SstvInset | null) => {
+    insetRef.current = next
+    setInset(next)
+    if (!next && selectedOvRef.current === INSET_SELECTION) setSelectedOv(null)
+    renderTx(modeSlugRef.current, true)
+  }
+  const removeInset = () => {
+    insetLoad.current++
+    commitInset(null)
+  }
+  const loadInset = async (g: SstvGalleryEntry) => {
+    const request = ++insetLoad.current
+    await withErrorToast(async () => {
+      const buf = await receivedBytes(g)
+      if (request !== insetLoad.current) return
+      const name = g.path.split(/[\\/]/).pop() ?? 'received-image'
+      let decoded = await decodeImage(new File([buf], name))
+      if (request !== insetLoad.current) return
+      if (!decoded) {
+        const canvas = document.createElement('canvas')
+        if (!drawBmp(canvas, buf)) throw new Error()
+        decoded = { img: canvas, w: canvas.width, h: canvas.height }
+      }
+      const position = insetRef.current ?? { x: 0.95, y: 0.95, size: 0.36 }
+      commitInset({ ...position, ...decoded })
+      setSelectedOv(INSET_SELECTION)
+      txCanvasRef.current?.focus({ preventScroll: true })
+    }, t('sstv.tx.inset.failed'))
+  }
   /** Banner text width via the transmit canvas's own context — the one measurer that
    *  matches what fillText will actually lay down. Crisp items never call it. */
   const measureBanner: BannerMeasure = (text, px) => {
@@ -1487,7 +1536,7 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
     /** Which gesture owns this pointer: the crop (source moves behind the frame) or a
      *  text overlay (the item moves over it). Decided ONCE at pointerdown by hit-test,
      *  so the two gestures share the canvas without ever fighting mid-drag. */
-    kind: 'crop' | 'overlay'
+    kind: 'crop' | 'overlay' | 'inset'
     itemId?: string
   } | null>(null)
   const axis = srcSize && txMode ? freeAxis(srcSize.w, srcSize.h, txMode.width, txMode.height) : 'none'
@@ -1511,6 +1560,16 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
       dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, scale, kind: 'overlay', itemId: hit.id }
       return
     }
+    const inset = insetRef.current
+    if (inset) {
+      const r = insetRect(inset, el.width, el.height)
+      if (rx >= r.x && rx < r.x + r.w && ry >= r.y && ry < r.y + r.h) {
+        setSelectedOv(INSET_SELECTION)
+        el.setPointerCapture?.(e.pointerId)
+        dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, scale, kind: 'inset' }
+        return
+      }
+    }
     if (selectedOvRef.current) setSelectedOv(null)
     if (axis === 'none') return
     el.setPointerCapture?.(e.pointerId)
@@ -1521,6 +1580,16 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
     const d = dragRef.current
     const src = srcRef.current
     if (!d || d.id !== e.pointerId || !src || !txMode) return
+    if (d.kind === 'inset') {
+      const inset = insetRef.current
+      if (!inset) return
+      insetRef.current = moveInset(inset, (e.clientX - d.x) / d.scale, (e.clientY - d.y) / d.scale, txMode.width, txMode.height)
+      setInset(insetRef.current)
+      d.x = e.clientX
+      d.y = e.clientY
+      scheduleRender()
+      return
+    }
     if (d.kind === 'overlay') {
       const dx = (e.clientX - d.x) / d.scale
       const dy = (e.clientY - d.y) / d.scale
@@ -1584,12 +1653,17 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
         setSelectedOv(null)
-        commitOverlays(overlaysRef.current.filter((it) => it.id !== sel))
+        if (sel === INSET_SELECTION) removeInset()
+        else commitOverlays(overlaysRef.current.filter((it) => it.id !== sel))
         return
       }
       const mv = d[e.key]
       if (mv) {
         e.preventDefault()
+        if (sel === INSET_SELECTION) {
+          if (insetRef.current) commitInset(moveInset(insetRef.current, -mv[0], -mv[1], txMode.width, txMode.height))
+          return
+        }
         commitOverlays(
           overlaysRef.current.map((it) =>
             it.id === sel ? moveItem(it, -mv[0], -mv[1], txMode.width, txMode.height) : it,
@@ -1614,6 +1688,7 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
   /** Double-click re-centres — the one-gesture way back to the default framing. */
   const recentre = () => {
     if (!srcRef.current) return
+    if (selectedOvRef.current === INSET_SELECTION) return
     centreRef.current = CENTRE
     renderTx(modeSlugRef.current, true)
   }
@@ -2348,14 +2423,14 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
                   onDoubleClick={recentre}
                   onKeyDown={onPreviewKeyDown}
                 />
-                {packed &&
-                  txMode &&
-                  overlays.map((it) => {
-                    if (it.id !== selectedOv) return null
-                    const r = overlayRect(it, txMode.width, txMode.height, measureBanner)
+                {packed && txMode && (() => {
+                    const item = overlays.find((it) => it.id === selectedOv)
+                    const r = selectedOv === INSET_SELECTION && inset
+                      ? insetRect(inset, txMode.width, txMode.height)
+                      : item && overlayRect(item, txMode.width, txMode.height, measureBanner)
+                    if (!r) return null
                     return (
                       <div
-                        key={it.id}
                         className="sstv-ov-outline"
                         style={{
                           left: `${(r.x / txMode.width) * 100}%`,
@@ -2365,7 +2440,7 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
                         }}
                       />
                     )
-                  })}
+                  })()}
               </div>
               {!packed && (
                 <div className="sstv-tx-drop-hint">{t('sstv.tx.drop.hint')}</div>
@@ -2386,6 +2461,42 @@ export function SstvView({ snap, theme = 'default', onSnap, active = true, onSet
             </div>
             {(packed != null || imageName != null || notice != null) && (
             <div className="sstv-compose-opts">
+            {packed && (gallery.length > 0 || inset) && (
+              <div className="sstv-ov-presets">
+                <select
+                  className="sstv-inset-picker"
+                  aria-label={t('sstv.tx.inset.choose')}
+                  value=""
+                  disabled={gallery.length === 0}
+                  onChange={(e) => {
+                    const picture = gallery.find((g) => g.path === e.target.value)
+                    if (picture) void loadInset(picture)
+                  }}
+                >
+                  <option value="" disabled>{t('sstv.tx.inset.choose')}</option>
+                  {gallery.map((g, i) => {
+                    const picture = [g.fskId, g.mode, fmtUtc(g.finishedUtc)].filter(Boolean).join(' / ')
+                    return <option key={g.path} value={g.path}>{i === 0 ? t('sstv.tx.inset.latest', { picture }) : picture}</option>
+                  })}
+                </select>
+                {inset && (
+                  <>
+                    <label>
+                      {t('sstv.tx.inset.size')}{' '}
+                      <select value={inset.size} onChange={(e) => commitInset({ ...inset, size: Number(e.target.value) })}>
+                        <option value={0.25}>25%</option>
+                        <option value={0.36}>36%</option>
+                        <option value={0.5}>50%</option>
+                      </select>
+                    </label>
+                    <button type="button" className="cockpit-popout"
+                      aria-label={t('sstv.tx.inset.remove')} title={t('sstv.tx.inset.remove')} onClick={removeInset}>
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
             {/* TEXT OVERLAYS — text composed onto the picture. One-click presets that work
                 with nothing configured (the Reply pulls the other station's call from
                 the newest FSK ID heard), plus free text. Items draw UNDER the ID plate

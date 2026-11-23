@@ -20,6 +20,7 @@ import * as api from '../api'
 import type { AppSnapshot, SstvHealth, SstvState } from '../types'
 import { overlayRect, type OverlayItem } from '../sstvOverlay'
 import { plateFor } from '../sstvIdOverlay'
+import { SSTV_ID_IN_IMAGE_KEY } from '../features/sstvIdInImage'
 
 // THE BUDGET (2026-10-09). The slowest case here, "draws operator text UNDER the ID plate — the ident…", takes 0.25 s
 // and 0.23 s on one core (two runs); a loaded full suite on this box has run cases up to 20 times slower than one
@@ -185,6 +186,7 @@ async function loadPicture() {
 }
 
 beforeEach(() => {
+  localStorage.removeItem(SSTV_ID_IN_IMAGE_KEY)
   getSstvState.mockReset().mockResolvedValue(IDLE)
   sstvArm.mockReset().mockResolvedValue({ ...IDLE, armed: true })
   sstvAutoArm.mockReset().mockResolvedValue(IDLE)
@@ -200,6 +202,59 @@ afterEach(() => {
 })
 
 describe('SSTV text overlays', () => {
+  it('adds a movable reception without blocking the callsign checkbox or triggering Send', async () => {
+    const ops = installRecordingCanvas()
+    const draw = (document.createElement('canvas').getContext('2d')!).drawImage
+    const earlier = { path: '/gallery/earlier.png', mode: 'Robot 36', finishedUtc: '2026-08-16T12:00:00Z', freqMhz: 14.23, lines: 240 }
+    const latest = { ...earlier, path: '/gallery/latest.png', finishedUtc: '2026-08-16T12:01:00Z' }
+    const heard = { ...IDLE, gallery: [earlier, latest] }
+    getSstvState.mockResolvedValue(heard)
+    sstvAutoArm.mockResolvedValue(heard)
+    vi.stubGlobal('__TAURI_INTERNALS__', { convertFileSrc: (p: string) => p })
+    const fetcher = vi.fn(async () => new Response(new Uint8Array([1, 2, 3])))
+    vi.stubGlobal('fetch', fetcher)
+    render(<SstvView snap={snap} />)
+    const send = await loadPicture()
+    const picker = await screen.findByRole('combobox', { name: 'Add received picture' })
+    expect((screen.getByRole('option', { name: /^Latest:/ }) as HTMLOptionElement).value).toBe(latest.path)
+    fireEvent.change(picker, { target: { value: earlier.path } })
+    const remove = await screen.findByRole('button', { name: 'Remove received picture' })
+    expect(fetcher).toHaveBeenCalledWith(earlier.path)
+    const lastDraw = () => {
+      const calls = vi.mocked(draw).mock.calls
+      return calls[calls.length - 1]!
+    }
+    const firstX = Number(lastDraw()[1])
+    expect(lastDraw()).toHaveLength(5)
+    const canvas = document.querySelector('.sstv-tx-preview')!
+    fireEvent.keyDown(canvas, { key: 'ArrowLeft', shiftKey: true })
+    expect(Number(lastDraw()[1])).toBeLessThan(firstX)
+    fireEvent.change(screen.getByLabelText('Inset size'), { target: { value: '0.5' } })
+    expect(lastDraw()[3]).toBe(160)
+    expect(plateIndexIn(ops)).toBeGreaterThanOrEqual(0)
+    const affirm = screen.getByLabelText(/already shows my callsign/i) as HTMLInputElement
+    expect(affirm.disabled).toBe(false)
+    ops.length = 0
+    vi.mocked(draw).mockClear()
+    fireEvent.click(affirm)
+    expect(affirm.checked).toBe(true)
+    expect(lastDraw()).toHaveLength(5)
+    expect(plateIndexIn(ops)).toBe(-1)
+    fireEvent.click(affirm)
+    expect(affirm.checked).toBe(false)
+    expect(plateIndexIn(ops)).toBeGreaterThanOrEqual(0)
+    fireEvent.click(affirm)
+    expect(sstvSend).not.toHaveBeenCalled()
+    sstvSend.mockResolvedValueOnce(heard)
+    fireEvent.click(send)
+    await waitFor(() => expect(sstvSend).toHaveBeenCalledTimes(1))
+    expect(sstvSend.mock.calls[0][4]).toBe(true)
+    fireEvent.click(remove)
+    expect(lastDraw()).toHaveLength(9)
+    expect(screen.queryByRole('button', { name: 'Remove received picture' })).toBeNull()
+    expect(sstvSend).toHaveBeenCalledTimes(1)
+  })
+
   it('draws operator text UNDER the ID plate — the ident always paints last', async () => {
     const ops = installRecordingCanvas()
     render(<SstvView snap={snap} />)
