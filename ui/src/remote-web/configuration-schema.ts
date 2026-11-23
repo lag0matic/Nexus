@@ -96,6 +96,7 @@ export const SETTINGS_KEYS = [
   'dataModesPlainSsb',
   'sstvHoldDataSubmode',
   'aprsDataFm',
+  'logStationPowerWithAmp',
   'setRigMode',
   'operatingMode',
   'licenseClass',
@@ -232,6 +233,10 @@ export const SETTINGS_KEYS = [
   'tunePowerPct',
   'splitMode',
   'decodeDepth',
+  'ft8Decoder',
+  'ft4Decoder',
+  'jtdxPreset',
+  'jtdxCustom',
   'decodeFLowHz',
   'decodeFHighHz',
   'apDecode',
@@ -249,6 +254,7 @@ export const SETTINGS_KEYS = [
   'sstvTxFskId',
   'pskRxAutoArm',
   'rttyRxAutoArm',
+  'rttyOverNewlines',
   'alertMyCall',
   'alertCq',
   'alertNew',
@@ -268,6 +274,7 @@ export const SETTINGS_KEYS = [
   'soundTxState',
   'soundDecodeTick',
   'soundCwTurn',
+  'soundLogPrompt',
   'bestCaller',
   'bestCallerMinSnr',
   'blockedCalls',
@@ -384,6 +391,8 @@ export const NEWER_SETTINGS = {
   tciServerSpots: false,
   // A station that predates the CW turn cue's sound plays none: that setting's default.
   soundCwTurn: false,
+  // …and one that predates the log prompt's sound plays none.
+  soundLogPrompt: false,
   // A station that predates the Needed board's WPX and WAE chips shows neither: both settings off.
   showWpxNeeds: false,
   showWaeNeeds: false,
@@ -391,6 +400,9 @@ export const NEWER_SETTINGS = {
   js8ResetActivity: false,
   // …and one that predates JS8Call's colours and fonts draws every JS8 pane in the theme's.
   js8PaneStyle: { light: {}, dark: {}, fonts: {} },
+  // A station that predates the "an amplifier Nexus can't read is inline" switch logs the radio's
+  // measured power: that setting off.
+  logStationPowerWithAmp: false,
 } as const
 /** The per-radio withheld list, mirroring Rust RADIO_WITHHELD_KEYS. Empty today by design: it
  *  exists so the first per-radio credential has somewhere to go that is not the wire, and so the
@@ -529,6 +541,7 @@ export const SETTINGS_SHAPES = {
   "dataModesPlainSsb": "boolean",
   "sstvHoldDataSubmode": "boolean",
   "aprsDataFm": "boolean",
+  "logStationPowerWithAmp": "boolean",
   "setRigMode": "boolean",
   "operatingMode": "string",
   "licenseClass": "string",
@@ -665,6 +678,10 @@ export const SETTINGS_SHAPES = {
   "tunePowerPct": "nullable-number",
   "splitMode": "string",
   "decodeDepth": "number",
+  "ft8Decoder": "string",
+  "ft4Decoder": "string",
+  "jtdxPreset": "string",
+  "jtdxCustom": "object",
   "decodeFLowHz": "number",
   "decodeFHighHz": "number",
   "apDecode": "boolean",
@@ -682,6 +699,7 @@ export const SETTINGS_SHAPES = {
   "sstvTxFskId": "boolean",
   "pskRxAutoArm": "boolean",
   "rttyRxAutoArm": "boolean",
+  "rttyOverNewlines": "boolean",
   "alertMyCall": "boolean",
   "alertCq": "boolean",
   "alertNew": "boolean",
@@ -701,6 +719,7 @@ export const SETTINGS_SHAPES = {
   "soundTxState": "boolean",
   "soundDecodeTick": "boolean",
   "soundCwTurn": "boolean",
+  "soundLogPrompt": "boolean",
   "bestCaller": "string",
   "bestCallerMinSnr": "nullable-number",
   "blockedCalls": "array",

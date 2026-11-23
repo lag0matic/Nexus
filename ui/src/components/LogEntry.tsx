@@ -63,7 +63,8 @@ import { ContestScoreChip } from './ContestScoreChip'
 import { pushToast, withErrorToast } from '../toast'
 import { isStreamInput } from '../remote-native/stream-input'
 import { normaliseTyped, oneLineTyped, upperTyped } from '../typedInput'
-import { IotaPrefillField, iotaInvalid, iotaToLog, useIotaPrefill } from './Iota'
+import { IotaPrefillField, iotaInvalid, iotaToLog, useIotaIslandPick, useIotaPrefill } from './Iota'
+import { withIotaIsland } from '../features/iotaGroups'
 
 // ---------------------------------------------------------------------------
 // THE DYNAMIC ENTRY STRIP (spec §9) — Call plus one box per slot the session's role
@@ -369,6 +370,12 @@ interface Props {
    * the moment this strip goes, since a strip that is not on screen has no call in it.
    */
   onEntryCall?: (call: string) => void
+  /**
+   * What a transmit macro's `{RST}` and `{HISNAME}` read from this strip: the report this contact
+   * will log as SENT (the contest strip's, in a contest) and the Name box as it stands. Called on
+   * mount and on every change, so the report keyed is the report logged.
+   */
+  onMacroFields?: (fields: { rstSent: string; name: string }) => void
   /** Called when the entry is cleared for the next contact: after one is logged, or by ✕. */
   onReset?: () => void
   /**
@@ -550,6 +557,7 @@ export function LogEntry({
   startedAt,
   onCallChange,
   onEntryCall,
+  onMacroFields,
   onReset,
   logRequest,
   onLogRequest,
@@ -1791,6 +1799,13 @@ export function LogEntry({
     return () => clearTimeout(id)
   }, [logCall])
   useEffect(() => () => onEntryCallRef.current?.(''), [])
+  // What a macro's {RST} and {HISNAME} key (`onMacroFields`): the report this contact logs as sent.
+  const macroRstSent = fdActive ? sentRstValue : rstSentShown.trim()
+  const onMacroFieldsRef = useRef(onMacroFields)
+  onMacroFieldsRef.current = onMacroFields
+  useEffect(() => {
+    onMacroFieldsRef.current?.({ rstSent: macroRstSent, name: logName.trim() })
+  }, [macroRstSent, logName])
 
   // `mode` is this cockpit's LOG mode; the scope flag mirrors the engine's worked-band sets
   // so the Dupe badge and the B4 chips can never disagree about what a dupe is. Until the
@@ -1903,6 +1918,8 @@ export function LogEntry({
   const [lookupTick, setLookupTick] = useState(0)
   const [logIota, setLogIota] = useState('')
   const iotaPrefill = useIotaPrefill(logCall, logIota, setLogIota, lookupTick, remoteMode || fdActive)
+  // The island within that group: only the operator's pick from its list, never filled.
+  const [logIsland, setLogIsland] = useIotaIslandPick(logIota)
 
   // QRZ callbook autofill — fills ONLY blank fields, never clobbers operator input. The
   // explicit button toasts; the on-blur auto-lookup is silent on failure so an operator
@@ -2487,6 +2504,8 @@ export function LogEntry({
           : undefined,
         remote ? null : iotaToLog(logIota),
       ),
+      // The island picked for that reference (IOTA_ISLAND_ID); none picked, none logged.
+      ...(!remote && logIsland !== null && iotaToLog(logIota) ? { extra: withIotaIsland(undefined, logIsland) } : {}),
     }
     if (remote) {
       try { await remote.submit(rec, overrideOpen ? 'explicit' : 'station'); reset(); loggedFromStrip(call, effBand); return true }
@@ -3142,6 +3161,7 @@ export function LogEntry({
             rows={editRows}
             receives={fdReceives}
             role={fieldDay?.role}
+            event={fieldDay?.event}
             bands={fieldDay?.bands}
             onSaving={() => {
               saving.current = true
@@ -3218,7 +3238,7 @@ export function LogEntry({
             const fromHistory = fillMarks[f.key]?.value === fdValue(f)
             const fillSource = fillMarks[f.key]?.source
             // What the box holds for this station's role: "County / State" in Illinois.
-            const caption = receivedCaption(f, fieldDay?.role)
+            const caption = receivedCaption(f, fieldDay?.role, fieldDay?.event)
             // The "RST sent" box stands just before the received report, sent then received, as
             // N1MM lays out Snt and Rcv (before the first box, for a contest that receives none).
             const sentHere = sentRstConst !== undefined && i === Math.max(0, fdReceives.findIndex((r) => r.kind === 'rst'))
@@ -3572,7 +3592,9 @@ export function LogEntry({
         </div>
       )}
 
-      {!remoteMode && !fdActive && <IotaPrefillField state={iotaPrefill} value={logIota} />}
+      {!remoteMode && !fdActive && (
+        <IotaPrefillField state={iotaPrefill} value={logIota} island={{ value: logIsland, onChange: setLogIsland }} />
+      )}
 
       <div className="le-row">
         <input

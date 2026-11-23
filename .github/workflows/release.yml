@@ -128,7 +128,17 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # When this run started, for publish: an updater signature older than this run is refused, so
+    # a signed file from an earlier run of the same version (a re-pushed tag) cannot be swapped in.
+    # A job output survives "re-run failed jobs", so a re-run of publish keeps the same window.
+    outputs:
+      started: ${{ steps.start.outputs.started }}
     steps:
+      # FIRST, before anything that can wait: this job starts with the run.
+      - name: Record when this run started
+        id: start
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -159,10 +169,82 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" --sha "$tag_sha"
 
   # ---------------------------------------------------------------------------------------
+  # THE IOTA LISTS — downloaded once, checked, and handed to the installer jobs as a workflow
+  # artifact. No cache: a release run reads nothing a less trusted workflow could have written.
+  #
+  # The IOTA island-group and islands lists (© RSGB and IOTA Ltd) ship in the installer with
+  # IOTA Ltd's permission and are never committed (src-tauri/resources/iota/README.md, NOTICE).
+  # iota-world.org answers HTTP 202 with no file while it rebuilds them; the script asks again
+  # (15/30/60 s). Even so, 1.25.0-beta.1's Linux x86_64 installer shipped without them, as
+  # 1.22.0's had, because each installer job downloaded on its own and only warned on a failure.
+  #
+  # FAIL CLOSED. This job is the one download. If it still fails after the retries, it fails,
+  # and every installer job, which needs it, does not run: no installer can ship without the
+  # lists. Re-run the workflow (or this job, then the rest) once the server answers.
+  #
+  # WHY NOT A CACHED FALLBACK. An Actions-cache copy of the last good lists was tried and
+  # refused in security review: any workflow run on main can save a main-scoped cache entry
+  # under any key, and actions/cache extracts with `tar -P`, so an entry is not confined to the
+  # `path` it names. A crafted entry could run code in whichever release job restored it, and
+  # every job holds the run's runtime token, which can upload an artifact that a later job
+  # downloads by pattern. So no job in this workflow restores an IOTA cache, and none should.
+  #
+  # The hand-over: one artifact by exact name, kept one day, holding only the three files the
+  # script wrote. Each installer job downloads it by name and the script checks it again
+  # (--checked: exactly those files, regular files within size limits, both lists passing the
+  # download checks, the manifest a JSON object). Each installer job's own artifact already
+  # carries the same lists inside the installer.
+  # ---------------------------------------------------------------------------------------
+  iota-lists:
+    name: IOTA lists (download and check, once)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # A job-level block REPLACES the workflow-level one; `contents: read` is for the checkout only.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
+
+      # The output goes outside the workspace, into a directory only the script writes, so the
+      # upload below can carry nothing else.
+      - name: Download the IOTA lists
+        run: |
+          set -euo pipefail
+          if ! node scripts/gen-iota-groups.mjs --download "$RUNNER_TEMP/iota-lists"; then
+            echo "::error::IOTA lists not downloaded, so no installer is built"
+            {
+              echo "### IOTA lists: not downloaded, so no installer is built"
+              echo "iota-world.org did not hand over the lists after every retry (see this job's log)."
+              echo "Re-run the workflow once the server answers."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexus-iota-lists
+          path: |
+            ${{ runner.temp }}/iota-lists/iota_groups.json
+            ${{ runner.temp }}/iota-lists/iota_islands.json
+            ${{ runner.temp }}/iota-lists/iota_groups.manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------------------
   # Linux x86_64 — .deb + AppImage via the same scripts/build-linux.sh developers use.
   # ---------------------------------------------------------------------------------------
   linux-x86:
     name: Linux x86_64 (.deb + AppImage)
+    needs: iota-lists
     # BUILT IN A PINNED CONTAINER, not on the runner. The build host's glibc IS the floor of every
     # published x86_64 artifact, so the image below decides who can run Nexus: ubuntu:22.04 is
     # glibc 2.35 (GLIBC_FLOOR). Pinned by digest, like the Pi jobs' `debian:${BASE}` images, so
@@ -243,25 +325,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
 
-      # The IOTA island-group list (© RSGB and IOTA Ltd) ships in the installer with IOTA Ltd's
-      # permission but is never committed (src-tauri/resources/iota/README.md, NOTICE), so the
-      # checkout has none. Best-effort, unlike DeepCW: without it the app checks island references
-      # by shape until its first monthly download, so a feed outage must not stop a release. The
-      # script asks again on a 202, a 5xx or no answer at all (15/30/60 s); if it still fails, the
-      # run's summary says so in a heading, not only in an annotation (1.22.0 shipped without the
-      # list unnoticed).
+      # The IOTA lists (© RSGB and IOTA Ltd; never committed, src-tauri/resources/iota/README.md)
+      # come from the iota-lists job, downloaded there once, as one artifact fetched by its exact
+      # name (never a pattern). The script checks the files again (--checked: exactly the three it
+      # writes) and fails the job when they do not pass, so no installer ships without the lists.
+      - name: Download the checked IOTA lists
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-iota-lists
+          path: ~/.nexus-iota-handover
+
       - name: Stage the IOTA island list (not committed — IOTA Ltd's permission)
         run: |
-          if ! node scripts/gen-iota-groups.mjs --download src-tauri/resources/iota; then
-            echo "::warning::IOTA island list not staged; this installer ships without it"
-            {
-              echo "### ⚠️ ${{ github.job }}: this installer ships WITHOUT the IOTA island list"
-              echo "iota-world.org did not hand over groups.json after every retry (see the step's log)."
-              echo "Re-run this job to include it; without it the app checks island references by shape"
-              echo "until its first monthly download."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          set -euo pipefail
+          node scripts/gen-iota-groups.mjs --checked "$HOME/.nexus-iota-handover" src-tauri/resources/iota
+          for f in iota_groups.json iota_islands.json iota_groups.manifest.json; do
+            if [ ! -s "src-tauri/resources/iota/$f" ]; then
+              echo "::error::src-tauri/resources/iota/$f is missing or empty after staging"
+              exit 1
+            fi
+          done
 
       # AppImage's bundler (appimagetool) normally needs FUSE, which hosted runners lack.
       # APPIMAGE_EXTRACT_AND_RUN makes it self-extract instead — the standard CI workaround.
@@ -478,6 +565,7 @@ jobs:
   # ---------------------------------------------------------------------------------------
   windows:
     name: Windows (NSIS installer)
+    needs: iota-lists
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -515,25 +603,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
 
-      # The IOTA island-group list (© RSGB and IOTA Ltd) ships in the installer with IOTA Ltd's
-      # permission but is never committed (src-tauri/resources/iota/README.md, NOTICE), so the
-      # checkout has none. Best-effort, unlike DeepCW: without it the app checks island references
-      # by shape until its first monthly download, so a feed outage must not stop a release. The
-      # script asks again on a 202, a 5xx or no answer at all (15/30/60 s); if it still fails, the
-      # run's summary says so in a heading, not only in an annotation (1.22.0 shipped without the
-      # list unnoticed).
+      # The IOTA lists (© RSGB and IOTA Ltd; never committed, src-tauri/resources/iota/README.md)
+      # come from the iota-lists job, downloaded there once, as one artifact fetched by its exact
+      # name (never a pattern). The script checks the files again (--checked: exactly the three it
+      # writes) and fails the job when they do not pass, so no installer ships without the lists.
+      - name: Download the checked IOTA lists
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-iota-lists
+          path: ~/.nexus-iota-handover
+
       - name: Stage the IOTA island list (not committed — IOTA Ltd's permission)
         run: |
-          if ! node scripts/gen-iota-groups.mjs --download src-tauri/resources/iota; then
-            echo "::warning::IOTA island list not staged; this installer ships without it"
-            {
-              echo "### ⚠️ ${{ github.job }}: this installer ships WITHOUT the IOTA island list"
-              echo "iota-world.org did not hand over groups.json after every retry (see the step's log)."
-              echo "Re-run this job to include it; without it the app checks island references by shape"
-              echo "until its first monthly download."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          set -euo pipefail
+          node scripts/gen-iota-groups.mjs --checked "$HOME/.nexus-iota-handover" src-tauri/resources/iota
+          for f in iota_groups.json iota_islands.json iota_groups.manifest.json; do
+            if [ ! -s "src-tauri/resources/iota/$f" ]; then
+              echo "::error::src-tauri/resources/iota/$f is missing or empty after staging"
+              exit 1
+            fi
+          done
 
       # FFTW, and any other native library build-windows-cross.sh compiles from a downloaded
       # tarball, is built HERE, with no secret in the environment: third-party builds run
@@ -666,6 +759,10 @@ jobs:
     name: Sign the Windows and Linux installers for self-update
     needs: [updater-signer, linux-x86, windows]
     runs-on: ubuntu-latest
+    # Whether nexus-updater-sigs was uploaded: a fork without the key uploads none, and publish
+    # downloads it by name, which fails on an artifact that does not exist.
+    outputs:
+      signed: ${{ steps.signed.outputs.signed }}
     steps:
       # For tauri.conf.json: the version the NSIS signature binds, stamped exactly as the build
       # jobs stamp it, and the public key every signature must match.
@@ -676,21 +773,29 @@ jobs:
       - name: Stamp the tag's version into tauri.conf.json
         run: bash scripts/stamp-version.sh
 
+      # EVERY DOWNLOAD HERE AND BELOW IS BY EXACT NAME, into a directory of its own, and checked to
+      # hold exactly the files its job uploads. A pattern takes in any artifact whose name matches,
+      # and every job in this run holds a token that can upload one, the build jobs included, which
+      # run third-party code. scripts/release-secrets.test.mjs refuses a pattern download.
       - uses: actions/download-artifact@v4
         with:
           path: signer
-          pattern: nexus-updater-signer
-          merge-multiple: true
+          name: nexus-updater-signer
       - uses: actions/download-artifact@v4
         with:
-          path: unsigned
-          pattern: nexus-windows
-          merge-multiple: true
+          path: unsigned/nexus-windows
+          name: nexus-windows
       - uses: actions/download-artifact@v4
         with:
-          path: unsigned
-          pattern: nexus-linux-x86
-          merge-multiple: true
+          path: unsigned/nexus-linux-x86
+          name: nexus-linux-x86
+      - name: Check each artifact holds exactly the expected files
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')
+          bash scripts/check-artifact-set.sh signer cargo-tauri
+          bash scripts/check-artifact-set.sh unsigned/nexus-windows "Nexus_${ver}_x64-setup.exe" "Nexus_${ver}_x64.sym.gz"
+          bash scripts/check-artifact-set.sh unsigned/nexus-linux-x86 "Nexus_${ver}_amd64.AppImage" "Nexus_${ver}_pc_amd64.deb"
 
       # THE KEY DECIDES WHETHER A SIGNATURE IS REQUIRED. latest.json's `add()` omits any platform
       # with no .sig, so a missing signature ships a manifest with no windows-x86_64 or
@@ -732,14 +837,21 @@ jobs:
           signer/cargo-tauri signer sign --app-version "$ver" "$exe" >/dev/null
           signer/cargo-tauri signer sign --app-version "$ver" "$app" >/dev/null
           # A key id: bytes 2..9 of the second line of a minisign key or signature file, which
-          # tauri base64-wraps whole.
-          keyid() { base64 -d | sed -n 2p | base64 -d | od -An -tx1 -j2 -N8 | tr -d ' \n'; }
-          want=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | keyid)
+          # tauri base64-wraps whole. Every reader in it reads to the end of its input: the runner
+          # can start this step with SIGPIPE ignored, so a reader that stops early (`od -N8` did)
+          # hands its writer "Broken pipe", and pipefail fails the release on a good signature.
+          # The id is cut out of the whole hex dump instead, and is exactly 16 hex digits or none.
+          keyid() {
+            local hex
+            hex=$(base64 -d | sed -n 2p | base64 -d | od -An -tx1 -v | tr -d ' \n')
+            [ "${#hex}" -ge 20 ] && printf '%s' "${hex:4:16}"
+          }
+          want=$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json | keyid) || want=
           [ -n "$want" ] || { echo "no updater public key in tauri.conf.json"; exit 1; }
           for f in "$exe" "$app"; do
             [ -s "$f.sig" ] || { echo "signing produced no .sig beside $f"; exit 1; }
             [ "$f.sig" -nt "$f" ] || { echo "the .sig is older than $f; refusing"; exit 1; }
-            got=$(keyid < "$f.sig")
+            got=$(keyid < "$f.sig") || got=
             [ "$got" = "$want" ] || { echo "$f.sig is signed by key $got, but clients trust $want; refusing"; exit 1; }
             # The trusted comment is "timestamp:…<TAB>file:…<TAB>version:…", the version last.
             case "$(base64 -d < "$f.sig" | sed -n 3p)" in
@@ -749,6 +861,10 @@ jobs:
             cp "$f.sig" sigs/
           done
           echo "signed for self-update with key $want (version $ver):"; ls -l sigs/
+
+      - name: Report whether the installers were signed
+        id: signed
+        run: if [ -n "$(ls -A sigs)" ]; then echo signed=true; else echo signed=false; fi >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -796,6 +912,7 @@ jobs:
   macos:
     name: macOS (${{ matrix.label }} .dmg)
     runs-on: ${{ matrix.runner }}
+    needs: iota-lists
     # `tsc -b` needs about 2.5 GB of JavaScript heap since the Chinese catalogs (2,048 MB, Node's
     # default on these 7 GB runners, aborts with exit 134; 3,072 MB passes). For the whole job, not
     # one step: the web UI is built here AND again by `cargo tauri build`'s beforeBuildCommand. The
@@ -803,6 +920,18 @@ jobs:
     # release run reaches this. Prove a change here with a workflow_dispatch of this file.
     env:
       NODE_OPTIONS: --max-old-space-size=4096
+    # WHICH BYTES EACH LEG BUILT. Both legs' updater tarballs are signed as Nexus.app.tar.gz for the
+    # same version in the same run, so their signatures cannot tell them apart: an artifact
+    # re-uploaded with the other leg's genuine files under this leg's names would pass every check
+    # in publish, and send each architecture's installs the other's app. Each leg reports the
+    # sha256 of its DMG and tarball here, under keys of its own (a matrix job's outputs combine when
+    # the keys differ), and publish checks the bytes it ships against them. Another job cannot
+    # rewrite a job output. release-secrets.test.mjs holds these keys to the matrix's legs.
+    outputs:
+      sha256-aarch64-dmg: ${{ steps.sum.outputs.sha256-aarch64-dmg }}
+      sha256-aarch64-tar: ${{ steps.sum.outputs.sha256-aarch64-tar }}
+      sha256-x64-dmg: ${{ steps.sum.outputs.sha256-x64-dmg }}
+      sha256-x64-tar: ${{ steps.sum.outputs.sha256-x64-tar }}
     strategy:
       # One leg failing must not cancel the other: a dry run should say which architecture broke.
       fail-fast: false
@@ -814,8 +943,11 @@ jobs:
             arch: arm64        # the Mach-O name, for scripts/check-macho-bundle.mjs
             # The gcc bottle for this runner's macOS that scripts/macos-static-runtime-imports.txt
             # was reviewed against, by its ghcr blob digest (see "Install build dependencies").
+            # ci.yml's macos-imports job pins this same bottle; scripts/release-secrets.test.mjs holds them equal.
             gcc_bottle: arm64_sequoia
             gcc_bottle_sha256: 8c57a4e5c65c93b90b280e3e761833f946b5a7d186f2067d239af44b71c5a577
+            # tauri-apps' cargo-tauri-<target>.zip for the pinned tauri-cli (see "Install tauri-cli").
+            tauri_cli_sha256: 7734f1d942dbe6e5fea91c1575452f4bf2cc942e6902f2d9d78513baa8527b24
             suffix: aarch64    # the file name: Nexus_<ver>_aarch64.dmg, as it always was
           - label: Intel
             runner: macos-15-intel
@@ -823,6 +955,7 @@ jobs:
             arch: x86_64
             gcc_bottle: sequoia
             gcc_bottle_sha256: d9c228e06901cfdc5c91b01f0119a56ea634ae3ed6504d15a3af03a65ae687f0
+            tauri_cli_sha256: 535b790c9d1995f67fdb21296a2abbf8026c7846b206cff9b93984eb740eab8b
             suffix: x64        # Nexus_<ver>_x64.dmg, matching the Windows _x64-setup.exe
     steps:
       - uses: actions/checkout@v7
@@ -932,25 +1065,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
 
-      # The IOTA island-group list (© RSGB and IOTA Ltd) ships in the installer with IOTA Ltd's
-      # permission but is never committed (src-tauri/resources/iota/README.md, NOTICE), so the
-      # checkout has none. Best-effort, unlike DeepCW: without it the app checks island references
-      # by shape until its first monthly download, so a feed outage must not stop a release. The
-      # script asks again on a 202, a 5xx or no answer at all (15/30/60 s); if it still fails, the
-      # run's summary says so in a heading, not only in an annotation (1.22.0 shipped without the
-      # list unnoticed).
+      # The IOTA lists (© RSGB and IOTA Ltd; never committed, src-tauri/resources/iota/README.md)
+      # come from the iota-lists job, downloaded there once, as one artifact fetched by its exact
+      # name (never a pattern). The script checks the files again (--checked: exactly the three it
+      # writes) and fails the job when they do not pass, so no installer ships without the lists.
+      - name: Download the checked IOTA lists
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-iota-lists
+          path: ~/.nexus-iota-handover
+
       - name: Stage the IOTA island list (not committed — IOTA Ltd's permission)
         run: |
-          if ! node scripts/gen-iota-groups.mjs --download src-tauri/resources/iota; then
-            echo "::warning::IOTA island list not staged; this installer ships without it"
-            {
-              echo "### ⚠️ ${{ github.job }}: this installer ships WITHOUT the IOTA island list"
-              echo "iota-world.org did not hand over groups.json after every retry (see the step's log)."
-              echo "Re-run this job to include it; without it the app checks island references by shape"
-              echo "until its first monthly download."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          set -euo pipefail
+          node scripts/gen-iota-groups.mjs --checked "$HOME/.nexus-iota-handover" src-tauri/resources/iota
+          for f in iota_groups.json iota_islands.json iota_groups.manifest.json; do
+            if [ ! -s "src-tauri/resources/iota/$f" ]; then
+              echo "::error::src-tauri/resources/iota/$f is missing or empty after staging"
+              exit 1
+            fi
+          done
 
       - name: Build the web UI
         run: |
@@ -959,9 +1097,38 @@ jobs:
 
       # Pinned, not "^2": tauri-cli 2.12.0 (2026-09-26) re-downloads linuxdeploy-plugin-gtk.sh over
       # the pinned copy (scripts/build-linux.sh refused the 1.15.0 AppImage for it). Every job builds
-      # with the version 1.14.0 shipped with; move it deliberately, all four installs together.
+      # with the version 1.14.0 shipped with; move it deliberately, all four installs together (here
+      # the version below and both legs' tauri_cli_sha256).
+      #
+      # THE PREBUILT, NOT `cargo install`. Compiling tauri-cli took 18.6 min of the Intel leg and
+      # 8.3 of the Apple Silicon one (1.24.0), and the Intel leg is the release's critical path.
+      # This is the binary tauri-apps publish for the same tag (their publish-cli-rs.yml: the
+      # tauri-cli 2.11.5 workspace, default features, so the same tauri-bundler 2.9.4 and
+      # tauri-macos-sign 2.3.4 `cargo install` resolves), pinned by digest so it cannot change
+      # under us. The trade: we run tauri-apps' build of that source instead of compiling it here,
+      # and in exchange no crates.io build script runs on this runner for it. Not actions/cache: a
+      # tag run reads caches only from its own tag and from main, which never runs this workflow,
+      # so it would never hit; and a cache any job on main can write is the wrong source for the
+      # binary the bundle step below hands the signing identity and the notarization key.
       - name: Install tauri-cli
-        run: cargo install tauri-cli --version "=2.11.5" --locked
+        env:
+          TAURI_CLI: 2.11.5
+          TAURI_CLI_SHA256: ${{ matrix.tauri_cli_sha256 }}
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/cargo-tauri.zip"
+          curl -fsSL --retry 3 -o "$zip" \
+            "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$TAURI_CLI/cargo-tauri-${{ matrix.target }}.zip"
+          echo "$TAURI_CLI_SHA256  $zip" | shasum -a 256 -c -
+          # A directory of its own, first on PATH: the runner image has no ~/.cargo/bin to put it in,
+          # and nothing else named cargo-tauri can win.
+          bin="$RUNNER_TEMP/tauri-cli"
+          mkdir -p "$bin"
+          unzip -o -q "$zip" cargo-tauri -d "$bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          got=$(PATH="$bin:$PATH" cargo tauri --version)
+          [ "$got" = "tauri-cli $TAURI_CLI" ] || { echo "::error::cargo tauri --version says '$got', not tauri-cli $TAURI_CLI"; exit 1; }
+          echo "$got from $bin"
 
       # Hamlib for macOS. Explicit here because this job runs `cargo tauri build` directly —
       # Linux and the Pi get it inside scripts/build-linux.sh, and macOS would silently ship
@@ -1002,8 +1169,8 @@ jobs:
       # BEFORE ANYTHING IS SIGNED: the app binary and the staged Hamlib, against the minimum and
       # the paths an operator's Mac has. Failing here costs no notarization.
       #
-      # Then the static gcc runtime the modem links (crates/tempo-fast-sys/build.rs: libgfortran.a
-      # and libquadmath.a beside the libgfortran.dylib gfortran reports, and libemutls_w.a where
+      # Then the static gcc runtime the modem links (crates/tempo-fast-sys/build.rs: libgfortran.a,
+      # libquadmath.a and libgomp.a beside the libgfortran.dylib gfortran reports, and libemutls_w.a where
       # gfortran reports it; the same lookups, so these are the files the link used). Its objects
       # are built for the runner's macOS, above the minimum, and the linked binary does not carry
       # that over; the linker's warning about it never reaches this log, because rustc hides a
@@ -1027,7 +1194,7 @@ jobs:
           gcc_lib=$(dirname "$("$fc" -print-file-name=libgfortran.dylib)")
           node scripts/check-macho-bundle.mjs --arch ${{ matrix.arch }} \
             --imports scripts/macos-static-runtime-imports.txt \
-            --archive "$gcc_lib/libgfortran.a" --archive "$gcc_lib/libquadmath.a" \
+            --archive "$gcc_lib/libgfortran.a" --archive "$gcc_lib/libquadmath.a" --archive "$gcc_lib/libgomp.a" \
             --archive "$("$fc" -print-file-name=libemutls_w.a)"
 
       # Imported only now, after the last build. From here until the bundle step deletes the
@@ -1228,6 +1395,21 @@ jobs:
           fi
           ( cd out && shasum -a 256 ./* )
 
+      # This leg's sha256 outputs (see the job's `outputs`), from exactly the files uploaded next.
+      # No tarball (a fork without the key) reports `none`, never an empty value, so macos-outputs
+      # can tell a leg that built no tarball from an output that never arrived.
+      - name: Report the sha256 of what this leg uploads
+        id: sum
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')
+          sfx=${{ matrix.suffix }}
+          f="out/Nexus_${ver}_${sfx}"
+          echo "sha256-${sfx}-dmg=$(shasum -a 256 "$f.dmg" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          tar=none
+          [ ! -f "$f.app.tar.gz" ] || tar=$(shasum -a 256 "$f.app.tar.gz" | cut -d' ' -f1)
+          echo "sha256-${sfx}-tar=$tar" >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-macos-${{ matrix.suffix }}
@@ -1259,16 +1441,36 @@ jobs:
         with:
           persist-credentials: false
 
-      # Both legs' artifacts; each smoke leg picks its own by file name below.
+      # For the artifact check below: the version its file names carry.
+      - name: Stamp the tag's version into tauri.conf.json
+        run: bash scripts/stamp-version.sh
+
+      # This leg's artifact, by its exact name (see sign-updaters).
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: nexus-macos-*
-          merge-multiple: true
+          name: nexus-macos-${{ matrix.suffix }}
+      # The DMG alone, or the DMG with the updater bundle and its signature. This job holds no
+      # secret, not even whether the key exists (its runner would be handed the key to find out):
+      # the macos job already fails when the key exists and no bundle was made, and publish
+      # checks the set again against the key.
+      - name: Check the artifact holds exactly the expected files
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')
+          f="Nexus_${ver}_${{ matrix.suffix }}"
+          if [ -e "dist/$f.app.tar.gz" ] || [ -e "dist/$f.app.tar.gz.sig" ]; then
+            bash scripts/check-artifact-set.sh dist "$f.dmg" "$f.app.tar.gz" "$f.app.tar.gz.sig"
+          else
+            bash scripts/check-artifact-set.sh dist "$f.dmg"
+          fi
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
 
       - name: Mount the DMG and Gatekeeper-assess the app
         run: |
@@ -1366,12 +1568,43 @@ jobs:
           minisign -Vm "$tarball" -p "$RUNNER_TEMP/updater.pub" -x "$RUNNER_TEMP/updater.minisig"
           echo "updater bundle verified: unpacks, signed app v$upver matches the DMG, minisign signature valid"
 
+  # Proves, on EVERY run, the dispatch dry run included, that each macOS leg's sha256 outputs
+  # reached the job's combined outputs. publish compares the bytes it ships against them, but runs only
+  # on a tag; this makes a regression in how a matrix job's outputs combine fail the rehearsal rather
+  # than the release. No checkout, no secret. LEGS is the macos matrix's suffixes, held equal to it by
+  # release-secrets.test.mjs.
+  macos-outputs:
+    name: Check every macOS leg reported its sha256 outputs
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require a 64-hex DMG and tarball sha256 (or none, with no key) from every leg
+        env:
+          LEGS: aarch64 x64
+          OUTPUTS: ${{ toJSON(needs.macos.outputs) }}
+        run: |
+          set -euo pipefail
+          for sfx in $LEGS; do
+            for kind in dmg tar; do
+              k="sha256-$sfx-$kind"
+              v=$(jq -r --arg k "$k" '.[$k] // ""' <<<"$OUTPUTS")
+              if [[ "$v" =~ ^[0-9a-f]{64}$ ]] || { [ "$kind" = tar ] && [ "$v" = none ]; }; then
+                echo "$k=$v"
+              else
+                echo "macos output $k is ${v:-missing}: not a sha256"; exit 1
+              fi
+            done
+          done
+
   # ---------------------------------------------------------------------------------------
   # Raspberry Pi — one .deb per live Pi OS base, native on the hosted arm64 runner.
   # (Same job as ci.yml's pi-deb; duplicated here so a tag builds everything in one run.)
   # ---------------------------------------------------------------------------------------
   pi:
     name: Raspberry Pi .deb (${{ matrix.base }})
+    needs: iota-lists
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
@@ -1404,25 +1637,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          # No cache restore in a release job, ever (a cache any main run can write); setup-node
+          # would start one by itself if a root package.json ever declared `packageManager`.
+          package-manager-cache: false
 
-      # The IOTA island-group list (© RSGB and IOTA Ltd) ships in the installer with IOTA Ltd's
-      # permission but is never committed (src-tauri/resources/iota/README.md, NOTICE), so the
-      # checkout has none. Best-effort, unlike DeepCW: without it the app checks island references
-      # by shape until its first monthly download, so a feed outage must not stop a release. The
-      # script asks again on a 202, a 5xx or no answer at all (15/30/60 s); if it still fails, the
-      # run's summary says so in a heading, not only in an annotation (1.22.0 shipped without the
-      # list unnoticed).
+      # The IOTA lists (© RSGB and IOTA Ltd; never committed, src-tauri/resources/iota/README.md)
+      # come from the iota-lists job, downloaded there once, as one artifact fetched by its exact
+      # name (never a pattern). The script checks the files again (--checked: exactly the three it
+      # writes) and fails the job when they do not pass, so no installer ships without the lists.
+      - name: Download the checked IOTA lists
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-iota-lists
+          path: ~/.nexus-iota-handover
+
       - name: Stage the IOTA island list (not committed — IOTA Ltd's permission)
         run: |
-          if ! node scripts/gen-iota-groups.mjs --download src-tauri/resources/iota; then
-            echo "::warning::IOTA island list not staged; this installer ships without it"
-            {
-              echo "### ⚠️ ${{ github.job }}: this installer ships WITHOUT the IOTA island list"
-              echo "iota-world.org did not hand over groups.json after every retry (see the step's log)."
-              echo "Re-run this job to include it; without it the app checks island references by shape"
-              echo "until its first monthly download."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          set -euo pipefail
+          node scripts/gen-iota-groups.mjs --checked "$HOME/.nexus-iota-handover" src-tauri/resources/iota
+          for f in iota_groups.json iota_islands.json iota_groups.manifest.json; do
+            if [ ! -s "src-tauri/resources/iota/$f" ]; then
+              echo "::error::src-tauri/resources/iota/$f is missing or empty after staging"
+              exit 1
+            fi
+          done
 
       # The ClubLog key, compiled in as on every other platform (#388). It goes in as a BuildKit
       # secret, which Dockerfile.pi mounts for the one RUN that compiles Nexus; a build arg would
@@ -1479,11 +1717,25 @@ jobs:
     needs: windows
     runs-on: windows-latest
     steps:
+      # For the artifact check below: the script, and the version its file names carry.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stamp the tag's version into tauri.conf.json
+        shell: bash
+        run: bash scripts/stamp-version.sh
+
+      # By its exact name (see sign-updaters).
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: nexus-windows
-          merge-multiple: true
+          name: nexus-windows
+      - name: Check the artifact holds exactly the expected files
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"version": *"([^"]+)".*/\1/')
+          bash scripts/check-artifact-set.sh dist "Nexus_${ver}_x64-setup.exe" "Nexus_${ver}_x64.sym.gz"
 
       - name: Silent-install the NSIS artifact
         shell: pwsh
@@ -1588,7 +1840,7 @@ jobs:
     # sign-updaters is here because the Windows and Linux updater signatures come from it, and
     # a pattern download from a job this one does not wait for can find nothing and still
     # succeed: latest.json would then drop both platforms without a word.
-    needs: [ci-evidence, linux-x86, windows, smoke-windows, sign-updaters, macos, smoke-macos, manual]
+    needs: [ci-evidence, linux-x86, windows, smoke-windows, sign-updaters, macos, smoke-macos, macos-outputs, manual]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # `actions: write` is for the downstream hand-off at the end of this job. Job-level
@@ -1603,28 +1855,117 @@ jobs:
           persist-credentials: false
           fetch-depth: 0   # need tags + history for the notes range
 
+      # Each by its exact name (see sign-updaters), checked, and only then gathered into dist/.
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: nexus-linux-x86
-          merge-multiple: true
+          path: artifacts/nexus-linux-x86
+          name: nexus-linux-x86
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: nexus-windows
-          merge-multiple: true
-      # Both macOS legs: nexus-macos-aarch64 and nexus-macos-x64.
+          path: artifacts/nexus-windows
+          name: nexus-windows
+      # Both macOS legs.
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: nexus-macos-*
-          merge-multiple: true
-      # The NSIS and AppImage .sig files, beside the installers they sign.
+          path: artifacts/nexus-macos-aarch64
+          name: nexus-macos-aarch64
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: nexus-updater-sigs
-          merge-multiple: true
+          path: artifacts/nexus-macos-x64
+          name: nexus-macos-x64
+      # The NSIS and AppImage .sig files, beside the installers they sign. A fork without the key
+      # uploads none.
+      - uses: actions/download-artifact@v4
+        if: needs.sign-updaters.outputs.signed == 'true'
+        with:
+          path: artifacts/nexus-updater-sigs
+          name: nexus-updater-sigs
+      # Brought into dist/ after latest.json (see "Bring in the manual"), checked with the rest.
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts/nexus-manual
+          name: nexus-manual
+
+      - name: Check each artifact holds exactly the expected files, and gather them
+        env:
+          # Whether the key exists, not the key: with it, every updater bundle and signature ships.
+          SIGNING_KEY_PRESENT: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          # Each macOS leg's sha256 of its DMG and tarball (see the macos job's `outputs`).
+          MACOS_SHA256: ${{ toJSON(needs.macos.outputs) }}
+        run: |
+          set -euo pipefail
+          # The version every file name carries; the next step proves it against tauri.conf.json.
+          ver="${GITHUB_REF_NAME#v}"
+          check() { bash scripts/check-artifact-set.sh "artifacts/$1" "${@:2}"; }
+          check nexus-linux-x86 "Nexus_${ver}_amd64.AppImage" "Nexus_${ver}_pc_amd64.deb"
+          check nexus-windows "Nexus_${ver}_x64-setup.exe" "Nexus_${ver}_x64.sym.gz"
+          check nexus-manual Nexus-Manual.pdf Nexus-Manual.epub
+          # Every macOS leg downloaded above, which release-secrets.test.mjs holds to the macos
+          # job's matrix: a leg the matrix builds is checked and published with no list here.
+          for d in artifacts/nexus-macos-*; do
+            sfx="${d#artifacts/nexus-macos-}"
+            f="Nexus_${ver}_${sfx}"
+            if [ "$SIGNING_KEY_PRESENT" = true ]; then
+              check "nexus-macos-$sfx" "$f.dmg" "$f.app.tar.gz" "$f.app.tar.gz.sig"
+            else
+              check "nexus-macos-$sfx" "$f.dmg"
+            fi
+            # And they are the bytes this leg built, not the other leg's (see the macos job).
+            built() { jq -r --arg k "sha256-$sfx-$1" '.[$k] // ""' <<<"$MACOS_SHA256"; }
+            same() {
+              [ -n "$2" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] \
+                || { echo "$1 is not the file the macos job built for $sfx (sha256 ${2:-not reported})"; exit 1; }
+            }
+            same "$d/$f.dmg" "$(built dmg)"
+            if [ "$SIGNING_KEY_PRESENT" = true ]; then
+              same "$d/$f.app.tar.gz" "$(built tar)"
+            else
+              [ "$(built tar)" = none ] || { echo "the macos job reported a $sfx tarball (or nothing) with no signing key"; exit 1; }
+            fi
+          done
+          if [ "$SIGNING_KEY_PRESENT" = true ]; then
+            check nexus-updater-sigs "Nexus_${ver}_x64-setup.exe.sig" "Nexus_${ver}_amd64.AppImage.sig"
+          else
+            [ ! -e artifacts/nexus-updater-sigs ] || { echo "updater signatures arrived with no signing key"; exit 1; }
+          fi
+          mkdir -p dist
+          # Every artifact just checked, the manual excepted (it joins dist/ after latest.json). A
+          # download this step does not check is refused rather than gathered unchecked.
+          for d in artifacts/*; do
+            case "${d#artifacts/}" in
+              nexus-manual) ;;
+              nexus-linux-x86|nexus-windows|nexus-updater-sigs|nexus-macos-*) mv "$d"/* dist/ ;;
+              *) echo "$d was downloaded but this step does not check it"; exit 1 ;;
+            esac
+          done
+
+      # TIE WHAT SHIPS TO WHAT WAS SIGNED. The installers and bundles were signed in other jobs and
+      # came back out of the artifact store; nothing above proves they are the bytes that were
+      # signed. A file replaced after signing would pass every other gate here and be published, and
+      # only self-updating clients would ever refuse it. So every signed file is verified against
+      # the public key compiled into every client (tauri.conf.json), with no secret: a mismatch or a
+      # missing .sig fails the release before it exists. The .debs, DMGs and symbol maps carry no
+      # updater signature and are not covered here.
+      - name: Verify every updater signature against the key clients trust
+        env:
+          # Whether the key exists, not the key: without it nothing was signed (a fork).
+          SIGNING_KEY_PRESENT: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          RUN_STARTED: ${{ needs.ci-evidence.outputs.started }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNING_KEY_PRESENT" != true ]; then
+            echo "note: unsigned build (no signing key) — no updater signatures to verify"; exit 0
+          fi
+          ver="${GITHUB_REF_NAME#v}"
+          signed=("dist/Nexus_${ver}_x64-setup.exe" "dist/Nexus_${ver}_amd64.AppImage")
+          for t in dist/Nexus_"${ver}"_*.app.tar.gz; do signed+=("$t"); done
+          # Each signature must also be FOR this release: this file name, this version, and made in
+          # this run (ci-evidence's start, less 300 s for clock skew between runners). Otherwise an
+          # older installer swapped in with its own valid .sig would pass. See the script's header
+          # for the macOS tarball's name.
+          [[ "$RUN_STARTED" =~ ^[0-9]+$ ]] || { echo "no run start time from ci-evidence"; exit 1; }
+          node scripts/verify-updater-sigs.mjs --version "$ver" --not-before "$(( RUN_STARTED - 300 ))" \
+            src-tauri/tauri.conf.json "${signed[@]}"
 
       - name: Derive + cross-check the version
         id: ver
@@ -1740,10 +2081,7 @@ jobs:
           cat dist/latest.json
 
       - name: Bring in the manual (PDF + EPUB)
-        uses: actions/download-artifact@v4
-        with:
-          name: nexus-manual
-          path: dist
+        run: mv artifacts/nexus-manual/Nexus-Manual.pdf artifacts/nexus-manual/Nexus-Manual.epub dist/
 
       - name: Create the GitHub Release
         env:
@@ -1816,11 +2154,29 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
+      # For scripts/check-artifact-set.sh.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # One per Pi base, each by its exact name (see sign-updaters).
       - uses: actions/download-artifact@v4
         with:
-          path: pidist
-          pattern: nexus-pi-*
-          merge-multiple: true
+          path: piartifacts/nexus-pi-bookworm
+          name: nexus-pi-bookworm
+      - uses: actions/download-artifact@v4
+        with:
+          path: piartifacts/nexus-pi-trixie
+          name: nexus-pi-trixie
+      - name: Check each artifact holds exactly the expected file, and gather them
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          mkdir -p pidist
+          for d in piartifacts/nexus-pi-*; do
+            base="${d#piartifacts/nexus-pi-}"
+            bash scripts/check-artifact-set.sh "$d" "Nexus_${ver}_pi_arm64_$base.deb"
+            mv "$d/Nexus_${ver}_pi_arm64_$base.deb" pidist/
+          done
       - name: Upload to the release + extend SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

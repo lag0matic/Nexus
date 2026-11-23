@@ -70,6 +70,7 @@ import { ALARM_CELL_VIEWS } from './features/alarmCellViews'
 import { resolveUnits, setUnitsMirror } from './units'
 import { setSwrCutoffMirror } from './swrCutoff'
 import { doubleBeep, processDecodes, txEarcon, type NeededAlert } from './alerts'
+import { useLogPromptSound } from './useLogPromptSound'
 import { openingToastSpec } from './openingAlert'
 import { announce } from './announce'
 import { Announcer } from './components/Announcer'
@@ -109,7 +110,7 @@ import type { BoxSource, RailLink } from './components/panes/CockpitBox'
 import { publishDashRailSwitch, type DashRailSwitch } from './components/dashRailSwitch'
 import { usePaneWidths, LEFT_MIN, RIGHT_MIN } from './usePaneWidths'
 import { PaneSeam } from './components/PaneSeam'
-import { WATERFALL_SPLIT_MAX, WATERFALL_SPLIT_MIN } from './features/paneSeam'
+import { TEMPO_WATERFALL_SPLIT_MAX, WATERFALL_SPLIT_MIN } from './features/paneSeam'
 import { TopBar } from './components/TopBar'
 import { StationList, type StationFilter } from './components/StationList'
 import { Conversation } from './components/Conversation'
@@ -243,6 +244,7 @@ import { SpotsPanel } from './components/SpotsPanel'
 import { LogConfirm } from './components/LogConfirm'
 import { ContestView } from './components/ContestView'
 import { CONTEST_SETUP_SAVED_EVENT } from './components/ContestSetupWizard'
+import { reloadCustomContests } from './features/customContests'
 import { ContestLargeEntry } from './components/ContestLogger'
 import { openContestLogger } from './features/contestLoggerLayout'
 import { ContestScreenAway, useContestScreenWindow } from './components/ContestScreenWindow'
@@ -276,6 +278,7 @@ import { BestTimesCardHost } from './components/BestTimesCard'
 import { noteRadioMode } from './features/bestTimesAsk'
 import { radioModeOf } from './features/bestTimes'
 import { useRadioSwitchNotice } from './useRadioSwitchNotice'
+import { useFt8StepDownNotice } from './useFt8StepDownNotice'
 
 // ⚠️ THIS FILE IS ON THE MIGRATED LIST (i18n/hardcoded-strings.test.ts). It is the shell: it
 // renders no cockpit control of its own, so what moved is its OWN prose — the loading line,
@@ -1930,6 +1933,10 @@ function App() {
     }
   }, [snap?.loggedTick, settings?.clearDxAfterLog, refreshNeeds])
 
+  // The log prompt's sound (#541, off by default): the popup coming up, or a contact Auto-log
+  // wrote with no popup to show it. Once each, never on a re-render (useLogPromptSound).
+  useLogPromptSound(snap ? (snap.pendingLog ?? null) : undefined, snap?.autoLoggedTick, settings?.soundLogPrompt === true)
+
   // The station refused the answer (its `expectedKey` is not the head's any more) or the call
   // failed: RE-READ rather than leave the operator looking at a hold that has moved on. Nothing
   // is logged or discarded on this path — the engine already refused it.
@@ -2252,8 +2259,8 @@ function App() {
   // next transmission to the DX. The backend starts/retargets the QSO + arms TX;
   // applying the returned snapshot makes the Tx panel's "next" dot land at once.
   const handleOverrideTx = useCallback((call: string, grid: string | null, text: string) => {
-    // Same own-call guard as handleCall — the engine no-ops on a self-target
-    // but returns a normal snapshot, which read as silent success here.
+    // Same own-call guard as handleCall — the engine refuses a self-target too, but that
+    // would read as a failure here; this says it plainly.
     const me = mycallRef.current.trim().toUpperCase()
     if (me && sameCall(call, me)) {
       pushToast(t('shell.ownCall', { call }), 'info', 2500)
@@ -2942,6 +2949,9 @@ function App() {
     [],
   )
 
+  // When the JTDX-style FT8 decoder's CPU guard steps its preset down: one line saying why.
+  useFt8StepDownNotice(snap)
+
   // When Nexus switches radio by itself and the station asked to be told: one line with Undo
   // (the operator's own radio pick, back to the radio it left) and Why? (the routing rules).
   useRadioSwitchNotice({
@@ -3091,6 +3101,10 @@ function App() {
     window.addEventListener(CONTEST_SETUP_SAVED_EVENT, handleSettingsSaved)
     return () => window.removeEventListener(CONTEST_SETUP_SAVED_EVENT, handleSettingsSaved)
   }, [handleSettingsSaved])
+  // The operator's own contests, read once, so every contest name on screen is the one they gave it.
+  useEffect(() => {
+    void reloadCustomContests()
+  }, [])
 
   const handleDismissOnboarding = useCallback(() => {
     localStorage.setItem(ONBOARD_KEY, '1')
@@ -3219,6 +3233,9 @@ function App() {
     setView('logbook')
   }, [])
   const openLogbookFor = isViewEnabled('logbook') ? openLogbook : undefined
+  // FT's "Contest: …" chip opens the Contest screen. A stable function: the hidden FT cockpit is
+  // memoised on its props, and a fresh arrow each poll would re-render it on every one.
+  const openContestScreen = useCallback(() => handleView('fieldDay'), [handleView])
 
   // Defense in depth: if the current view's feature got disabled (e.g. toggled
   // off in Settings while viewing it), fall back to the profile's landing view.
@@ -3527,7 +3544,7 @@ function App() {
         className="tempo-wf-seam"
         storageKey="nexus.split.tempo.waterfall"
         min={WATERFALL_SPLIT_MIN}
-        max={WATERFALL_SPLIT_MAX}
+        max={TEMPO_WATERFALL_SPLIT_MAX}
         defaultPct={25}
         label={t('shell.waterfall.splitter.label')}
       />
@@ -4536,6 +4553,9 @@ function App() {
           // The mode badge names the contest the engine runs: the session's, never the pick, which
           // the engine runs as ARRL Field Day when the loaded rules do not carry it.
           runningContest={snap.fieldDay?.event}
+          // With the contest switch on and the station in plain QSO mode, the badge names the picked
+          // contest instead of QSO (the engine has no session to name yet).
+          contestOn={fdActive ? settings?.fdEvent?.trim() || 'arrlfd' : undefined}
         />
         {/* CRASH CONTAINMENT — inside `.shell` and AFTER the rail, deliberately.
             A render throw in a view used to unmount the ENTIRE root (0.24.6 field
@@ -4573,6 +4593,8 @@ function App() {
               companionAddr={settings?.companionAddr}
               fdActive={settings?.fdActive ?? false}
               fdRuleset={fdRuleset}
+              fdEvent={settings?.fdEvent}
+              onOpenContest={openContestScreen}
               superFoxCalls={superFoxCalls}
               blockedCalls={settings?.blockedCalls ?? NO_CALLS}
               onToggleBlocked={handleToggleBlocked}
@@ -4642,6 +4664,7 @@ function App() {
                 wheelSensitivity={settings?.wheelTuneSensitivity ?? 1}
                 panels={rttyPanels}
                 macros={settings?.macros}
+                opName={settings?.opName}
                 onMacrosSaved={saveMacrosMirror}
                 onOpenSettings={openSettingsAt}
               />
@@ -4661,6 +4684,7 @@ function App() {
                 wheelSensitivity={settings?.wheelTuneSensitivity ?? 1}
                 panels={pskPanels}
                 macros={settings?.macros}
+                opName={settings?.opName}
                 onMacrosSaved={saveMacrosMirror}
                 onOpenSettings={openSettingsAt}
               />

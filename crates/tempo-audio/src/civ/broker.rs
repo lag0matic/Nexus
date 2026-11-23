@@ -1576,11 +1576,19 @@ impl RigBackend for CivBackend {
     /// `nothing_new_rides_between_the_go_and_ptt_on` and
     /// `an_unkey_never_waits_on_the_band_lock`.
     fn set_ptt(&self, on: bool) -> bool {
+        self.try_set_ptt(on).is_ok()
+    }
+
+    /// [`Self::set_ptt`] with its outcome told apart: the radio's `FA` (or a key refused before
+    /// any frame goes out) is a refusal; no `FB` before the deadline, or no engine left, is no
+    /// answer, since the frame may already be on the wire and the radio keyed. The frame is the
+    /// same one either way.
+    fn try_set_ptt(&self, on: bool) -> Result<(), SetFault> {
         // A key is refused where the link may not key; an unkey never is.
         if on && self.keying_refused("T 1").is_some() {
-            return false;
+            return Err(SetFault::Refused);
         }
-        self.ack(commands::set_ptt(self.addr, on))
+        self.answer(commands::set_ptt(self.addr, on))
     }
 
     fn set_vfo(&self, vfo: &str) -> bool {
@@ -1836,6 +1844,20 @@ impl RigBackend for CivBackend {
         // Sub band, selection restored, same discipline as the frequency —
         // including the remembered stray selection on a refused restore.
         let ok = self.select("Sub") && self.ack(commands::set_mode(self.addr, m, None));
+        // ⛔ #480 / #508: `06` leaves the DATA flag alone, so a Sub band last used for FT8
+        // kept USB-D under a voice uplink. Every mode here is a plain one (`PKTUSB` is refused
+        // above while engaged), so DATA goes off — Main's off frame, `1A 06 00 00`, while Sub
+        // is still selected, a NAK tolerated as Main tolerates it (a radio may NAK a redundant
+        // off). A mode/DATA setting only: no PTT, no frequency, the order otherwise unchanged.
+        // A refusal stays tolerated, but is written to the CI-V diagnostic log, so a radio that
+        // will not take it in satellite mode shows there instead of passing for "Ok".
+        if ok {
+            if let Err(why) = self.answer(commands::set_data_mode(self.addr, false, None)) {
+                super::diag::note(&format!(
+                    "satellite uplink: Sub band DATA off (1A 06 00 00) not taken: {why:?}"
+                ));
+            }
+        }
         let restored = self.select("Main");
         g.sel_stray = !restored;
         if restored {
@@ -2927,6 +2949,39 @@ mod tests {
         }
     }
 
+    /// ⛔ ISSUES #480 / #508 (IC-9700 linear pass): the downlink came up LSB, as asked, and
+    /// the uplink USB-D. In satellite mode the uplink's sideband went to the Sub band as a
+    /// bare `06 <mode>`, and `06` leaves the radio's separate DATA flag (`1A 06`) alone — so
+    /// a Sub band last used for FT8 kept DATA on, and a voice uplink transmitted USB-D. The
+    /// write now says DATA off (`1A 06 00 00`, Main's own off frame) while Sub is still
+    /// selected, before Main is handed back. The frame order is the claim.
+    #[test]
+    fn a_satellite_uplink_mode_turns_the_sub_bands_data_mode_off() {
+        let (_d, port, regs) = daemon_with_regs();
+        let (mut c, mut rd) = client(port);
+        assert_eq!(roundtrip(&mut c, &mut rd, "F 435640000\n"), "RPRT 0\n");
+        assert_eq!(roundtrip(&mut c, &mut rd, "S 1 Sub\n"), "RPRT 0\n");
+        // The scene: DATA left on by an earlier FT8 session.
+        regs.lock().unwrap().data_mode = true;
+
+        let n = regs.lock().unwrap().wire.len();
+        assert_eq!(roundtrip(&mut c, &mut rd, "X USB 0\n"), "RPRT 0\n");
+        let r = regs.lock().unwrap();
+        let frames = hex_frames(&r.wire[n..]);
+        let pos = |f: &str| frames.iter().position(|w| w == f);
+        let sub = pos("FE FE A2 E0 07 D1 FD").expect("Sub selected");
+        let mode = pos("FE FE A2 E0 06 01 FD").expect("USB written");
+        let off = pos("FE FE A2 E0 1A 06 00 00 FD").expect("DATA off written");
+        let main = pos("FE FE A2 E0 07 D0 FD").expect("Main handed back");
+        assert!(
+            sub < mode && mode < off && off < main,
+            "DATA off rides the Sub selection, after the mode: {frames:?}"
+        );
+        assert!(!r.data_mode, "the uplink is plain USB, not USB-D");
+        assert_eq!(r.sub_mode, 0x01, "USB on the Sub band");
+        assert!(!r.sel_sub, "selection handed back to Main");
+    }
+
     #[test]
     fn an_ab_split_sets_its_tx_vfos_mode_through_26_01() {
         // ⭐ THE V/U FM FIELD REPORT (IC-9700, 2026-08-16): the TX VFO was in
@@ -3707,6 +3762,37 @@ mod tests {
             ),
             ("RPRT 0\n", "RPRT -1\n", "RPRT -5\n", 7_074_000)
         );
+    }
+
+    /// ⭐ A KEY THE RADIO DID NOT ANSWER IS NOT A KEY IT REFUSED. The PTT frame went out; with no
+    /// ack before the deadline the radio may be keyed, so `T 1` is answered Hamlib's `RPRT -5`,
+    /// which Nexus's own client reads as no answer in time. It was `RPRT -1`, a refusal, which the
+    /// radio loop took for a key that keyed nothing. The NG stays `RPRT -1`. The frame is the same
+    /// `1C 00 01` both times.
+    #[test]
+    fn a_key_the_radio_does_not_answer_is_rprt_minus_5_and_an_ng_stays_rprt_minus_1() {
+        use crate::rigctld_server::{handle_command, Handled};
+        let (_e, b, regs) = backend_on(0x94, Some(IcomModel::Ic7300));
+        let reply = |line: &str| match handle_command(line, &*b) {
+            Handled::Reply(r) => r,
+            Handled::Close => panic!("{line} closed the connection"),
+        };
+        // This fixture answers PTT NG unless told to say nothing.
+        let refused = reply("T 1");
+        regs.lock().unwrap().drop_ptt_writes = 1;
+        let unanswered = reply("T 1");
+        assert_eq!(
+            (refused.as_str(), unanswered.as_str()),
+            ("RPRT -1\n", "RPRT -5\n")
+        );
+        let keys = regs
+            .lock()
+            .unwrap()
+            .acted
+            .iter()
+            .filter(|(_, cmd, data)| *cmd == 0x1C && data.as_slice() == [0x00, 0x01])
+            .count();
+        assert_eq!(keys, 2, "the key frame went out both times, unchanged");
     }
 
     /// ⭐ A MODE THE RADIO DID NOT ANSWER IS NOT A MODE IT REFUSED. Three mode writes through the

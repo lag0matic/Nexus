@@ -26,13 +26,26 @@ from collections import Counter, defaultdict
 # file it just wrote. Do not edit them by hand: a pin that disagrees with the CSV beside it
 # reports a translator's untouched file as damaged.
 # >>> make-kit pins
-EXPECTED_ROWS = 7080
-EXPECTED_KEYS_SHA = '3141db1ea0512696b9d65e19b56b1b666af57708e3f1f655f0fb319860a42940'
-EXPECTED_ENGLISH_SHA = '8bc28af579169c0e96189e63042e059d6f3b55fe5a61744927d39aab8282ab4a'
-EXPECTED_DNT_SHA = '641cf7821d889b42d0103cd8166d788c687a4ac81a8e22e6f44914b4f7fe0df4'
-EXPECTED_TIERS = {1: 769, 2: 320, 3: 1116, 4: 479, 5: 3040, 6: 1356}
+EXPECTED_ROWS = 10702
+EXPECTED_KEYS_SHA = 'dec38b2e02d6bd2f9c2cf17eeb4c8a3e65deb6f2e945e75b944c94216c78165b'
+EXPECTED_ENGLISH_SHA = '464133db9cfea8f2e4ede11574a6297bc7eb495fd6904ba7af99b60e85d48cb6'
+EXPECTED_DNT_SHA = '433b31759574035c63716d584d6dacd5e0d87ac53f7c80404382a3411bbb8ce4'
+EXPECTED_TIERS = {1: 996, 2: 364, 3: 1802, 4: 577, 5: 4166, 6: 2797}
 # <<< make-kit pins
 COLUMNS = ['priority', 'key', 'english', 'italian', 'do_not_translate', 'notes']
+
+# ── Deliberate exceptions to the do_not_translate column ────────────────────────────────────
+# Every plain term on a row's do_not_translate list must appear in the Italian, except where
+# Italian usage overrules the list. Each entry names the term, the spelling that must appear in
+# its place, and the rows it applies to (None = every row). The replacement is still checked: an
+# override is the same term spelt the Italian way, never permission to drop it.
+DNT_OVERRIDES = {
+    # "NO LIVE DATA" is a status chip, and DATA there is the English word for data. The
+    # jack-label rule (DATA, the rear-panel input on a radio) caught it. It reads NESSUN DATO LIVE.
+    'DATA': ('DATO', {'nowbar.prop.offline', 'map.prov.none', 'dxped.prov.none', 'connect.prov.offline'}),
+    # Italian does not inflect QSO: "i QSO", never "i QSOs". The term itself survives.
+    'QSOs': ('QSO', None),
+}
 
 RE_PLACEHOLDER = re.compile(r'\{\{(\w+)\}\}')
 RE_SINGLE_BRACE = re.compile(r'(?<!\{)\{([a-z]\w*)\}(?!\})')
@@ -119,6 +132,14 @@ def is_all_invariant(english, required):
     return not re.search(r'[A-Za-z]{2}', stripped)
 
 
+def overridden(term, key, it):
+    """True when DNT_OVERRIDES lets this row spell `term` the Italian way, and it does."""
+    if term not in DNT_OVERRIDES:
+        return False
+    spelling, keys = DNT_OVERRIDES[term]
+    return (keys is None or key in keys) and spelling in it
+
+
 def check_row(row, rep):
     key = row['key']
     english = row['english']
@@ -190,7 +211,7 @@ def check_row(row, rep):
 
     # 4. Ham vocabulary and other terms of art listed in do_not_translate.
     plain = [t for t in dnt if not (t.startswith('{') or t.startswith('<'))]
-    absent = [t for t in plain if t not in it]
+    absent = [t for t in plain if t not in it and not overridden(t, key, it)]
     if absent:
         rep.error('a term that must be copied through is not in the Italian', key,
                   'English: %s\nItalian: %s\nNot found: %s\nIf you believe one of these '

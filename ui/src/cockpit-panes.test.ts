@@ -256,7 +256,7 @@ describe('the fence: styles.css never names a structural class', () => {
     // The listening level's button in the top bar (#468), the RX meter itself: a styles.css padding or
     // border on it would widen the bar's line, which has no slack at 1366x768 on FT.
     'listen-trigger',
-    'ch-overflow', 'ch-overflow-panel', 'ch-overflow-open', 'cw-wpm-compact',
+    'ch-overflow', 'ch-overflow-panel', 'ch-overflow-open', 'ch-overflow-start', 'cw-wpm-compact',
     // The My station picker in the top bar (2026-11-03): it stands over the callsign, out of the bar's
     // line; a styles.css margin or width on it would put it back in the line and wrap the bar.
     'mycall-picker', 'station-profile-picker',
@@ -277,6 +277,9 @@ describe('the fence: styles.css never names a structural class', () => {
     'status-lane-keep',
     // …and the lane's own box (2026-11-08): where it stands decides whether the bar's Stop TX moves for it.
     'status-lane', 'status-lane-gap',
+    // …and the operator chip beside it (2026-11-14): a styles.css width, flex or padding on it would put its text
+    // width back in the bar's line and wrap the Tx-cycle group in French and Russian at the floor.
+    'topbar-opchip', 'topbar-opchip-tag', 'topbar-opchip-text',
     // SSTV's composer row (#479): picture side and options side by side, wrapping by the composer's own width.
     // A styles.css direction, basis or floor on one could stack it again or run it past the pane sideways.
     'sstv-compose-row', 'sstv-compose-stage', 'sstv-compose-stage-packed', 'sstv-compose-opts',
@@ -902,8 +905,9 @@ describe('panes are sized by the grid, never by themselves', () => {
       for (const m of r.body.matchAll(/min-height\s*:\s*([^;]+)/g)) {
         const v = m[1].trim()
         if (v === '0') continue
-        // An em floor, or the one knob over an em fallback (`--cockpit-region-floor`, fenced below).
-        if (r.selector === '.cockpit-panes' && /^(\d+(\.\d+)?em|var\(--cockpit-region-floor, \d+(\.\d+)?em\))$/.test(v)) continue
+        // The one knob over the stock floor (`--cockpit-region-floor`, fenced below): an em floor that yields to a share of
+        // a short window, as FT's lower region and the hosted FT's do (2026-11-12).
+        if (r.selector === '.cockpit-panes' && /^var\(--cockpit-region-floor, max\(min\(\d+(\.\d+)?em, calc\(0?\.\d+ \* var\(--vh-eff\)\)\), min\(\d+(\.\d+)?em, \(\d+px - var\(--vh-eff\)\) \* \d+\)\)\)$/.test(v)) continue
         // The hosted FT region has the same shell-valve contract. Its smaller
         // viewport-capped floor is paired with computed overflow guards in
         // cockpit-shells.test.ts and real compiled-browser reachability tests.
@@ -929,20 +933,44 @@ describe('panes are sized by the grid, never by themselves', () => {
       r!.body.replace(/\s+/g, ' '),
       'the region must floor itself (em units — px are zoom-hostile) so vertical deficit ' +
         'overflows the shell and its valve scrolls.',
-    ).toMatch(/min-height: (var\(--cockpit-region-floor, )?\d+(\.\d+)?em/)
+    ).toMatch(/min-height: var\(--cockpit-region-floor, max\(min\(\d+(\.\d+)?em, /)
+  })
+
+  it('the stock floor is 18em and yields to 25 % of a short window from 600 px up (2026-11-12, 25 % since 2026-11-13)', () => {
+    // On the smallest supported screen (1366×768 at 175 %, which the app fits to 65 %: a 674 px effective window) a
+    // plain 18em held every scope at its own 8em floor and still overflowed the shell: CW scrolled 15 px, Phone 20, and
+    // Phone's scope drew a 10 px picture (Chrome). Under 600 px every shell scrolls whatever the floor, and a yielding
+    // floor there put SSTV's composer warning out of reach (900×600 at 175 %), so it does not yield there.
+    // 30 % until the now-bar took a line of the top bar (2026-11-13): the cockpit lost 33 px at the floor screen and at
+    // 30 % the scope paid all of it (Phone's picture 26 → 6 px); at 25 % the feeds and the log pay it.
+    // The declaration is RESOLVED, at the font's 14 px, across the heights that matter.
+    const r = RULES.find((x) => x.selector === '.cockpit-panes')!
+    const v = /min-height\s*:\s*var\(--cockpit-region-floor, (.*)\)\s*$/m.exec(r.body.replace(/;\s*$/gm, ''))?.[1] ?? ''
+    const at = (vh: number) => {
+      const js = v.replace(/var\(--vh-eff\)/g, `${vh}px`).replace(/(\d+(?:\.\d+)?)em/g, (_, n) => `${Number(n) * 14}px`)
+        .replace(/(\d+(?:\.\d+)?)px/g, '$1').replace(/\bmax\(/g, 'Math.max(').replace(/\bmin\(/g, 'Math.min(').replace(/\bcalc\(/g, '(')
+      return Function(`return (${js})`)() as number
+    }
+    expect(() => at(674), `\`${v}\` does not resolve`).not.toThrow()
+    expect(at(674), 'the floor screen at its fit: 25 % of 674').toBeCloseTo(0.25 * 674, 6)
+    expect(at(674), '…and room for a pane at its 10em floor under its 2em title bar').toBeGreaterThanOrEqual(12 * 14)
+    for (const vh of [840, 900]) expect(at(vh), `at ${vh} px, 25 %`).toBeCloseTo(0.25 * vh, 6)
+    for (const vh of [1008, 1080, 1440]) expect(at(vh), `at ${vh} px, the 18em it always was`).toBe(18 * 14)
+    for (const vh of [343, 438, 512, 599]) expect(at(vh), `at ${vh} px (under 600), the 18em it always was`).toBe(18 * 14)
   })
 
   it('the region-floor knob is set by RTTY alone, from the frames’ own yielding floors', () => {
     // `.cockpit-panes { min-height: var(--cockpit-region-floor, 18em) }`. RTTY's transcript and log strip
-    // stood on a yielding floor of their own before they moved into a region (`--rtty-fill-floor`, 6em to
+    // stood on a yielding floor of their own before they moved into a region (`--rtty-fill-floor`, 5em to
     // 10em with the shell's height); the knob makes the region stand on exactly that, so the shell's valve
     // fires no sooner than it did (`scripts/browser-probe --desktop rttyfit`). Anywhere else a lower floor
     // is the crush the base floor exists to stop, and a higher one is more shell scroll. Both sheets.
     const sets = [...RULES, ...STYLES_RULES].filter((r) => /--cockpit-region-floor\s*:/.test(r.body))
     expect(sets.map((r) => r.selector)).toEqual(['.rtty-cockpit'])
     expect(/--cockpit-region-floor\s*:\s*([^;]+)/.exec(sets[0].body)![1].trim()).toBe('calc(2 * var(--rtty-fill-floor) + var(--space-3))')
-    // The floor it is built from still yields and still floors at a readable 6em.
-    expect(/--rtty-fill-floor\s*:\s*([^;]+)/.exec(sets[0].body)![1].trim()).toBe('max(6em, min(10em, calc((100% - 30em) / 2)))')
+    // The floor it is built from still yields and floors at 5em (a title bar and two lines; 6em until the now-bar took
+    // a line of the top bar and RTTY's waterfall picture fell under 28 px at the floor screen on CI).
+    expect(/--rtty-fill-floor\s*:\s*([^;]+)/.exec(sets[0].body)![1].trim()).toBe('max(5em, min(10em, calc((100% - 30em) / 2)))')
   })
 
   it('the log column cap cannot out-pay the feed track (§11.6 maximize-tracks)', () => {
@@ -1681,6 +1709,10 @@ describe('THE SHORT-WINDOW TIER (1080p pass): the chrome tightens at an effectiv
     ['the top bar', [['app'], ['topbar', 'topbar--ft']], 'gap', [12], [18]],
     ['the cockpit header', [['app'], ['cockpit-header']], 'gap', [8], [12]],
     ['the header’s mode controls', [['app'], ['cockpit-header'], ['ch-mode-extras']], 'gap', [8], [12]],
+    // The left rail's section list: on a laptop it holds more sections than fit, so its spacing steps too.
+    ['the rail’s section list', [['app'], ['mode-nav'], ['mode-nav-top']], 'gap', [2], [6]],
+    ['a rail section', [['app'], ['mode-nav'], ['mode-nav-top'], ['mode-btn']], 'padding', [3, 4], [8, 4]],
+    ['a Digital mode in the rail', [['app'], ['mode-nav'], ['mode-nav-top'], ['mode-nav-group'], ['mode-btn', 'sub']], 'padding', [3, 4], [6, 4]],
   ]
   it.each(CASES)('%s: %s steps from STOCK above 1100 to TIGHT at 1100 and below', (name, chain, prop, tight, stock) => {
     const w = classChainWinner(chain, prop)
@@ -1795,10 +1827,12 @@ describe('THE ONE-ROW TOP BAR AND HEADER (1080p pass): what the folds show and h
     expect(classChainWinner([['topbar'], ['tier-toggle'], ['tier-btn', 'active', 'tier-menu-btn']], 'display')?.value).toBe('none')
   })
 
-  it('the now-bar in the bar is its own width and never grows (a message must not re-wrap it), and draws no frame', () => {
+  it('the now-bar in the bar always takes a whole second line of it (no state or chip decides the bar’s height), and draws no frame', () => {
     const slot = [['topbar'], ['topbar-now']]
-    expect(classChainWinner(slot, 'flex')?.value, 'a grower would share the status lane’s room').toBe('0 1 auto')
-    expect(classChainWinner(slot, 'min-width')?.value).toBe('min(100%, 18em)')
+    // A content-width now-bar stood on the first line where it fit: "TX" fit and "RX" did not at 1920×1080 at 150 %,
+    // and every transmit moved the cockpit 18.9 px (topbarnow-probe holds it in Chrome).
+    expect(classChainWinner(slot, 'flex')?.value, 'the whole line, whatever the first line or its chips hold').toBe('0 0 100%')
+    expect(classChainWinner(slot, 'min-width'), 'no floor to share a line with').toBeNull()
     const bar = [['topbar'], ['topbar-now'], ['now-bar', 'now-bar-inbar']]
     expect(classChainWinner(bar, 'padding')?.value).toBe('0')
     expect(classChainWinner(bar, 'background')?.value).toBe('transparent')
@@ -1836,6 +1870,14 @@ describe('THE ONE-ROW TOP BAR AND HEADER (1080p pass): what the folds show and h
     // Out of flow, so opening it moves no control in the header, the strip or the dock.
     expect(classChainWinner([['ch-overflow'], ['ch-overflow-panel']], 'position')?.value).toBe('absolute')
     expect(classChainWinner([['ch-overflow']], 'position')?.value).toBe('relative')
+  })
+
+  it('the header’s ⋯ group opens leftward from its button by default, rightward (and slid back inside) on the start side', () => {
+    expect(classChainWinner([['ch-overflow'], ['ch-overflow-panel', 'ch-overflow-open']], 'right')?.value).toBe('0')
+    expect(classChainWinner([['ch-overflow'], ['ch-overflow-panel', 'ch-overflow-open']], 'left')).toBeNull()
+    const start = [['ch-overflow'], ['ch-overflow-panel', 'ch-overflow-open', 'ch-overflow-start']]
+    expect(classChainWinner(start, 'left')?.value).toBe('var(--ch-overflow-offset, 0px)')
+    expect(classChainWinner(start, 'right')?.value, 'the base rule’s right: 0 would pin both edges').toBe('auto')
   })
 
   it('FT8 Roster’s rail gives Band Activity three shares to Rx Frequency’s one by default (a stored share still wins)', () => {
@@ -2035,6 +2077,39 @@ describe('THE STATUS LANE: zero wide to the bar’s line breaker, and nothing gr
   })
 })
 
+describe('THE TOP BAR’S OPERATOR CHIP: a small floor to the bar’s line breaker, first to the free room, the call before “OP”', () => {
+  // In the Help group at its text width, "Set operator" wrapped the Tx-cycle group in French and Russian at the floor when
+  // contest mode came on, and FT's Stop TX moved down a row. The geometry is real Chrome's (stopvisible's operator-chip guard).
+  const chip = [['app'], ['topbar'], ['theme-chip', 'op-chip', 'topbar-opchip']]
+  it('a zero basis and a 6.5em floor, never its text width, so the bar decides its lines without its words', () => {
+    const flex = classChainWinner(chip, 'flex')
+    expect(flex?.sheet).toBe('cockpit-panes.css')
+    const [grow, shrink, basis] = flex!.value.split(/\s+/)
+    expect(basis).toBe('0')
+    expect(shrink).toBe('1')
+    expect(classChainWinner(chip, 'min-width')?.value).toBe('6.5em')
+    // …and it takes the free room before the lane does, so its text is whole wherever the line has the room.
+    const lane = classChainWinner([['app'], ['topbar'], ['status-lane']], 'flex')!.value.split(/\s+/)[0]
+    expect(Number(grow), 'it grows ahead of the lane').toBeGreaterThan(100 * Number(lane))
+  })
+  it('it stops at its own text; inside it “OP” gives way before the call, and the words end in an ellipsis', () => {
+    expect(classChainWinner(chip, 'max-width')?.value).toBe('max-content')
+    expect(classChainWinner(chip, 'overflow')?.value).toBe('hidden')
+    expect(classChainWinner(chip, 'white-space')?.value).toBe('nowrap')
+    expect(classChainWinner(chip, 'display')?.value).toBe('inline-flex')
+    const shrinkOf = (cls: string) => Number(classChainWinner([...chip, [cls]], 'flex')!.value.split(/\s+/)[1])
+    expect(shrinkOf('topbar-opchip-tag'), '“OP” shrinks first').toBeGreaterThan(100 * shrinkOf('topbar-opchip-text'))
+    for (const part of ['topbar-opchip-tag', 'topbar-opchip-text']) {
+      expect(classChainWinner([...chip, [part]], 'min-width')?.value, part).toBe('0')
+      expect(classChainWinner([...chip, [part]], 'overflow')?.value, part).toBe('hidden')
+    }
+    expect(classChainWinner([...chip, ['topbar-opchip-text']], 'text-overflow')?.value).toBe('ellipsis')
+  })
+  it('control: without the class nothing here takes it out of the line', () => {
+    expect(classChainWinner([['app'], ['topbar'], ['theme-chip', 'op-chip']], 'flex')).toBeNull()
+  })
+})
+
 describe('NOTHING PARKED COVERS STOP TX: the bottom surface squeezes into the room the strip leaves, and FT’s strip parks its first line', () => {
   // Computed across both sheets for elements modelled with the classes and attributes the components give them
   // (chainWinner), never a presence match. The geometry itself is real Chrome's: scripts/browser-probe --desktop
@@ -2097,5 +2172,42 @@ describe('NOTHING PARKED COVERS STOP TX: the bottom surface squeezes into the ro
     expect(pad, 'the keyboard docks’ parked keep row is no longer cleared').toContain('var(--cockpit-txdock-keep-h')
     // Keyed, the strip's wash is an animation of opaque colours over the same box; nothing unparks it.
     expect(v([...strip.slice(0, -1), ['cockpit-qso', 'cockpit-ftstrip', 'panel', 'tx']], 'position')?.value).toBe('sticky')
+  })
+})
+
+describe('Settings ▸ Services ▸ Confirmations: the LoTW Sync buttons stay inside their column (#532)', () => {
+  // The two buttons ("Download confirmations", "Download everything again") shared a flex row that
+  // could not wrap, each at its full text width. In a column narrower than the pair the row ran out
+  // of its grid track and over the Station Location field beside it — width-driven, worse in a
+  // longer language. The row now wraps, and a button may shrink (its text wrapping) rather than
+  // stand wider than the column, so neither line can leave the track at any width.
+  const VIEWPORTS = ['xs', 'sm', 'md', 'lg', 'xl'] as const
+  const at = (vp: string) => [
+    new Set([`[data-viewport='${vp}']`]),
+    new Set(['settings-grid']),
+    new Set(['settings-field']),
+    new Set(['settings-input-row', 'settings-input-row--wrap']),
+  ]
+  for (const vp of VIEWPORTS) {
+    it(`at ${vp} the row wraps and a button can shrink to the column`, () => {
+      const row = at(vp)
+      const display = chainWinner(row, blockDecl('display'))
+      expect(display?.value, `\`${display?.sheet}: ${display?.selector}\``).toBe('flex')
+      const wrap = chainWinner(row, blockDecl('flex-wrap'))
+      expect(wrap?.value, `\`${wrap?.sheet}: ${wrap?.selector}\` decides whether the buttons wrap`).toBe('wrap')
+      const button = [...row, new Set(['settings-refresh'])]
+      const flex = chainWinner(button, blockDecl('flex'))
+      expect(flex?.value, `\`${flex?.sheet}: ${flex?.selector}\` — a button that cannot shrink stands wider than a narrow column`).toBe('0 1 auto')
+      const max = chainWinner(button, blockDecl('max-width'))
+      expect(max?.value, `\`${max?.sheet}: ${max?.selector}\``).toBe('100%')
+      const ws = chainWinner(button, blockDecl('white-space'))
+      expect(ws?.value ?? 'normal', `\`${ws?.sheet}: ${ws?.selector}\` — a label that cannot wrap cannot shrink`).not.toBe('nowrap')
+    })
+  }
+
+  it('control: every other input row keeps its one-line layout, and its buttons their width', () => {
+    const row = [new Set(['settings-grid']), new Set(['settings-field']), new Set(['settings-input-row'])]
+    expect(chainWinner(row, blockDecl('flex-wrap'))).toBeNull()
+    expect(chainWinner([...row, new Set(['settings-refresh'])], blockDecl('flex'))?.value).toBe('0 0 auto')
   })
 })

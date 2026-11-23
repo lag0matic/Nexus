@@ -9,7 +9,7 @@
 [package]
 publish = false
 name = "tempo"
-version = "1.24.0-longwave.16"
+version = "1.25.0-longwave.18"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["KD9TAW <kd9taw@protonmail.com>"]
@@ -52,10 +52,14 @@ name = "Nexus"
 path = "src/main.rs"
 
 [lib]
-# The Tauri app logic lives in the library so it can be unit-tested and
-# (on mobile) reused as the entry point. `main.rs` is a thin wrapper.
+# The Tauri app logic lives in the library so it can be unit-tested. `main.rs` is a thin wrapper.
+# An rlib only: the template's staticlib and cdylib are Tauri's mobile entry points, and Nexus
+# builds no mobile app. A cdylib cannot take libtempo's static GNU OpenMP runtime (libgomp.a is
+# not built -fPIC and uses local-exec TLS, which `-shared` refuses: R_X86_64_TPOFF32), and the
+# runtime has to be static (tempo-fast-sys build.rs, link_openmp). The executable is PIE, which
+# takes both.
 name = "tempo_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -94,6 +98,10 @@ tauri-plugin-autostart = "2"
 # plugin's own dependency, NOT registered as a plugin — the webview gets no filesystem ACL.
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
+# The version in a leftover updater folder's name, compared with the running build's
+# (`updater_leftovers.rs`). NOT A NEW PACKAGE: already in this tree through tauri (whose
+# `PackageInfo::version` is this type), MIT OR Apache-2.0.
+semver = "1"
 # `raw_value`: a relay lane's proof covers an operation request exactly as the relay wrote it
 # (remote_service/lanes.rs). Already compiled in through tauri; named here so nothing leans on that.
 serde_json = { version = "1", features = ["raw_value"] }

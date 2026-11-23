@@ -36,7 +36,10 @@
 //! - an IPv6 address that carries an IPv4 one (mapped, compatible, NAT64, 6to4 or Teredo) is read as
 //!   that IPv4 address, as the hosted stream reads it (`tempo_stream::session::reachable`), and port 0
 //!   is refused;
-//! - a road takes at most [`CANDIDATES`] in all, so a peer cannot have it probe a range.
+//! - a road takes at most [`CANDIDATES`] in all, per generation of credentials (a restart starts
+//!   a new one), so a peer cannot have it probe a range; and a restart lets the relay's
+//!   permissions and channels for the generation before go (all but the pair's own peer): never
+//!   renewed again, each lapses in its own time, so restarts never grow what the relay renews.
 //!
 //! A refused candidate is dropped, and noted once in this build's own words, never echoed; the link
 //! goes on, since a computer behind a NAT names its private host address as any end does. A check
@@ -51,6 +54,29 @@
 //! ICE's or the TURN server's own (a check, an answer) is dropped unread, before a road's keys
 //! are tried on it. Until a pair is selected nothing is heard, and nothing goes.
 //!
+//! ⛔ **A pair is selected only once this end's own check on it was answered** (`State::drive`):
+//! a nominating check alone, which anyone who saw one on the path can replay from an address of
+//! their own, never moves it. And the agent hears a check or an answer only from where the road
+//! admits it (`State::admits`): an answer only from where this end sent that check; a check from
+//! a new address, which makes a peer-reflexive candidate, only before a pair is selected and only
+//! up to [`CANDIDATES`] of them. So after it connects, a road no longer follows the other end to a
+//! new address (a NAT that rebinds): it falls silent, which fails safe (the station's presence
+//! lapses), until the roads restart.
+//!
+//! ⛔ **A silent road restarts over the link** ([`IceRoad::restart`]): this computer checks its
+//! pair every [`CONSENT_EVERY`] once it has one, and a road the other end has answered none of
+//! those checks on for [`RESTART_SILENCE`] ([`IceRoad::stalled`]) is restarted at both ends by
+//! messages on the command link (`crate::link`), never by anything on the road: new credentials,
+//! the other end's candidates, pairs, checks and peer-reflexive slots forgotten, and the pair let
+//! go, so the road then finds a pair as it did at first, under every rule above, and a check
+//! captured before the restart is answered by neither end. At most once every [`RESTART_EVERY`]
+//! here; the station ends a connection that asks sooner than [`RESTART_FLOOR`] ([`Restarts`]).
+//! Known limits: a road whose pair is through this computer's relay is not recovered when this
+//! computer's own NAT rebinds (its TURN allocation is bound to the old address), and an onlooker
+//! who replays a recent answer of the other end's from its address can hold a restart off; both
+//! leave the road silent, which fails safe. A STUN message whose first attribute is its MESSAGE-INTEGRITY never reaches the agent
+//! (`tempo_stream::stun::integrity_first`).
+//!
 //! ## What never waits
 //!
 //! [`IceRoad::send`] is what a Stop, a press and the audio go out by, on whatever thread asks. It
@@ -59,12 +85,13 @@
 //! thread. The road's thread does everything else inside [`IceRoad::recv`]: the agent's checks and
 //! timers, the TURN client's requests and refreshes, the STUN exchange, and the pair's changes. A Stop
 //! goes by the same pair, the same way, as the press it stops.
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use is::stun::{StunMessage, StunPacket};
-use is::{Candidate, IceAgent, IceAgentEvent, IceCreds, Protocol, Sha1HmacProvider};
+use is::{Candidate, CandidateKind, IceAgent, IceAgentEvent, IceCreds, Protocol, Sha1HmacProvider};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -81,6 +108,53 @@ const CREDENTIAL_BYTES: usize = 256;
 /// A STUN binding to the STUN server: sent again at 0.5, 1.5 and 3.5 s, then given up.
 const STUN_SENDS: u32 = 4;
 const STUN_RTO: Duration = Duration::from_millis(500);
+/// How many of its own checks a road remembers, to know where each went: far more than the agent
+/// has outstanding at once.
+const CHECKS_KEPT: usize = 256;
+/// ⛔ An internet road that has connected and then heard no answer from the other end on its pair
+/// for this long is restarted over the command link ([`IceRoad::stalled`], `crate::link`).
+pub const RESTART_SILENCE: Duration = Duration::from_millis(1500);
+/// ⛔ The most often this computer restarts its roads: one restart, then nothing for this long.
+pub const RESTART_EVERY: Duration = Duration::from_secs(5);
+/// ⛔ The station's own floor: a restart asked for sooner than this after the last one is no
+/// computer of this build's, and ends the connection.
+pub const RESTART_FLOOR: Duration = Duration::from_secs(2);
+/// Once this computer's road has its pair, the agent checks it at least this often (its longest
+/// retransmission time), so a live road, even one carrying nothing, answers well inside
+/// [`RESTART_SILENCE`].
+const CONSENT_EVERY: Duration = Duration::from_millis(500);
+
+/// When a set of roads was last restarted: this computer's pace ([`Restarts::due`]) and the
+/// station's floor ([`Restarts::taken`]), so no storm of restarts is ever made or taken.
+#[derive(Default)]
+pub struct Restarts {
+    last: Option<Instant>,
+}
+
+impl Restarts {
+    /// This computer: whether to restart its roads at `now`, `stalled` as they are: never more
+    /// often than once every [`RESTART_EVERY`].
+    pub fn due(&mut self, stalled: bool, now: Instant) -> bool {
+        stalled && self.after(now, RESTART_EVERY)
+    }
+
+    /// The station: whether a restart the computer asks for at `now` is taken: never one sooner
+    /// than [`RESTART_FLOOR`] after the last.
+    pub fn taken(&mut self, now: Instant) -> bool {
+        self.after(now, RESTART_FLOOR)
+    }
+
+    fn after(&mut self, now: Instant, gap: Duration) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < gap)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 /// ICE's HMAC-SHA1 (its checks' MESSAGE-INTEGRITY), on ring, as the rest of the roads' crypto is.
 #[derive(Debug)]
@@ -271,8 +345,18 @@ struct State {
     refused: usize,
     /// The remote candidates' addresses: each is a peer the relay must permit.
     peers: Vec<SocketAddr>,
-    /// The pair the agent last nominated: this end's address on it and the other end's.
+    /// The pair the road follows: this end's address on it and the other end's. And the one the
+    /// agent last nominated, while no check this end sent on it has been answered.
     nominated: Option<(SocketAddr, SocketAddr)>,
+    nominating: Option<(SocketAddr, SocketAddr)>,
+    /// The checks this end sent, newest [`CHECKS_KEPT`]: each one's transaction id and where it
+    /// went (the peer, for a check through the relay).
+    checks: VecDeque<([u8; 12], SocketAddr)>,
+    /// Whether the road has had a pair since it was bound (a restart leaves it so), and when the
+    /// other end last answered one of this end's checks on its pair, under its credentials (or
+    /// when the road was bound or restarted, if later).
+    connected: bool,
+    answered: Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -317,7 +401,7 @@ pub fn reads_as_stun(tag: &crate::datagram::Tag) -> bool {
 pub fn contract_text() -> String {
     format!(
         "internet roads {} {} candidates {CANDIDATES} of {CANDIDATE_BYTES} credentials \
-         {CREDENTIAL_BYTES} open.roads opened.roads candidate\n",
+         {CREDENTIAL_BYTES} open.roads opened.roads candidate restart restarted\n",
         String::from_utf8_lossy(crate::datagram::INTERNET_STOP_LABEL),
         String::from_utf8_lossy(crate::datagram::INTERNET_AUDIO_LABEL),
     )
@@ -409,6 +493,10 @@ impl IceRoad {
                 refused: 0,
                 peers: Vec::new(),
                 nominated: None,
+                nominating: None,
+                checks: VecDeque::new(),
+                connected: false,
+                answered: now,
             }),
             route: Mutex::new(None),
         })
@@ -467,6 +555,46 @@ impl IceRoad {
     /// read; one it reads but will not probe is dropped, and `true` (`State::candidate`).
     pub fn add_candidate(&self, line: &str) -> bool {
         line_shaped(line) && lock(&self.state).candidate(line, Instant::now())
+    }
+
+    /// ⛔ An ICE restart (RFC 8445 §2.4), asked for over the command link only, never by anything
+    /// that arrives on the road: fresh credentials from the operating system's randomness, every
+    /// candidate of the other end's, pair, check and peer-reflexive slot forgotten, and the pair
+    /// let go, so nothing goes or is heard on the road until a pair is selected again under the
+    /// same rules as at first (`State::admits`, `State::drive`). This end's own candidates stay,
+    /// under the new credentials. The road's new offer, for the link; `None`, and nothing changed,
+    /// without randomness.
+    pub fn restart(&self) -> Option<Offer> {
+        self.restart_at(Instant::now())
+    }
+
+    fn restart_at(&self, now: Instant) -> Option<Offer> {
+        let credentials = credentials()?;
+        let mut state = lock(&self.state);
+        state.restart(credentials, now);
+        // Under the state's lock, as the road's thread sets it: no pair is followed from here.
+        *lock(&self.route) = None;
+        drop(state);
+        Some(self.offer())
+    }
+
+    /// ⛔ Whether this road connected and the other end has since answered none of its checks on
+    /// its pair for [`RESTART_SILENCE`] (counted from the last restart, too): the way a NAT that
+    /// rebinds shows itself, since neither end follows the other to a new address. Only an answer
+    /// under the other end's credentials, from where the check went, counts. At this computer, which
+    /// checks its pair every [`CONSENT_EVERY`] once it has one.
+    pub fn stalled(&self, now: Instant) -> bool {
+        let state = lock(&self.state);
+        state.connected && now.saturating_duration_since(state.answered) >= RESTART_SILENCE
+    }
+
+    /// The road as one that connected and has heard no answer since `RESTART_SILENCE` before
+    /// `now`: for a test of what a stalled road leads to.
+    #[cfg(test)]
+    pub(crate) fn stall(&self, now: Instant) {
+        let mut state = lock(&self.state);
+        state.connected = true;
+        state.answered = now - RESTART_SILENCE;
     }
 
     /// The pair ICE selected, if it has.
@@ -539,6 +667,16 @@ impl State {
         };
         if candidate.proto() != Protocol::Udp {
             return false;
+        }
+        // ⛔ A line of the other end's from before a restart, still on its way: under credentials
+        // the road no longer holds, or none yet. Dropped unread and uncounted; the link goes on.
+        let current = self.agent.remote_credentials().map(|c| c.ufrag.clone());
+        if current.is_none()
+            || candidate
+                .ufrag()
+                .is_some_and(|u| Some(u) != current.as_deref())
+        {
+            return true;
         }
         let peer = candidate.addr();
         if !self.reach.reaches(peer) || self.taken >= CANDIDATES {
@@ -618,10 +756,21 @@ impl State {
             return None;
         }
         if turn::is_stun(&buffer[..length]) {
+            // ⛔ Never one the agent would panic on (`tempo_stream::stun::integrity_first`).
+            if tempo_stream::stun::integrity_first(&buffer[..length]) {
+                return None;
+            }
             // The agent takes only a check under this road's credentials, or the answer to one of
-            // its own (`IceAgent::accepts_message`, asked inside).
-            if let Ok(message) = StunMessage::parse(&buffer[..length]) {
-                self.agent.handle_packet(
+            // its own (`IceAgent::accepts_message`, asked inside), and is handed only those from
+            // where the road admits them (`State::admits`).
+            let parsed = StunMessage::parse(&buffer[..length]).ok();
+            // `turn::is_stun` holds it to at least the 20-byte header.
+            let id: [u8; 12] = buffer[8..20].try_into().ok()?;
+            if let Some(message) = parsed.filter(|message| self.admits(message, from, id)) {
+                // An answer from the pair's other end (admitted only from where its check went).
+                let on_pair = message.is_successful_binding_response()
+                    && self.nominated.is_some_and(|(_, theirs)| theirs == from);
+                let taken = self.agent.handle_packet(
                     now,
                     StunPacket {
                         proto: Protocol::Udp,
@@ -630,6 +779,10 @@ impl State {
                         message,
                     },
                 );
+                // Taken: its MESSAGE-INTEGRITY is the other end's.
+                if taken && on_pair {
+                    self.answered = now;
+                }
             }
             return None;
         }
@@ -638,6 +791,65 @@ impl State {
         // for a direct one). Anything else is dropped here, unread.
         let (ours, theirs) = self.nominated?;
         (theirs == from && ours == local).then_some(length)
+    }
+
+    /// ⛔ Whether a check or an answer from `from`, under transaction `id`, may reach the agent.
+    /// - An answer only from where this end sent that very check (RFC 8445 §7.2.5.2.1): `is`
+    ///   0.11.1 finds the pair by transaction id alone, so an answer whose source was forged would
+    ///   make a pair to an address that never answered succeed.
+    /// - A check from an address one of the other end's candidates names, always.
+    /// - A check from a new address makes a peer-reflexive candidate (RFC 8445 §7.3.1.3), and one
+    ///   captured on the path replays from any address, so a road takes at most [`CANDIDATES`] of
+    ///   them, and only before its pair is selected, at either end. After it, an onlooker who can
+    ///   forge a source address could otherwise have the shack check its address and copy this
+    ///   computer's answer there; so a computer whose NAT rebinds is not followed, and the road
+    ///   falls silent until its link opens it again.
+    fn admits(&self, message: &StunMessage, from: SocketAddr, id: [u8; 12]) -> bool {
+        if !message.is_binding_request() {
+            return self
+                .checks
+                .iter()
+                .any(|&(sent, to)| sent == id && to == from);
+        }
+        let remote = self.agent.remote_candidates();
+        if remote.clone().any(|candidate| candidate.addr() == from) {
+            return true;
+        }
+        self.nominated.is_none()
+            && remote
+                .filter(|candidate| candidate.kind() == CandidateKind::PeerReflexive)
+                .count()
+                < CANDIDATES
+    }
+
+    /// ⛔ The restart [`IceRoad::restart`] asks for, at `now`, under `credentials`.
+    fn restart(&mut self, credentials: IceCreds, now: Instant) {
+        self.agent.ice_restart(credentials, true);
+        // Its candidates again, as lines under the new credentials, each to be told afresh.
+        self.gathered = self
+            .agent
+            .local_candidates()
+            .map(|candidate| candidate.to_sdp_string())
+            .collect();
+        self.told = 0;
+        self.taken = 0;
+        // ⛔ The relay lets the old generation's peers go, all but the pair's own (most often the
+        // other end comes back there): otherwise each restart would let the other end add
+        // [`CANDIDATES`] more permissions and channels, refreshed for as long as the road lasts.
+        // Let go, they are no longer renewed, and lapse (`Turn::keep_only`).
+        if let Some(relay) = self.relay.as_mut() {
+            let kept: Vec<SocketAddr> = self
+                .nominated
+                .map(|(_, theirs)| theirs)
+                .into_iter()
+                .collect();
+            relay.keep_only(&kept);
+        }
+        self.peers.clear();
+        self.nominated = None;
+        self.nominating = None;
+        self.checks.clear();
+        self.answered = now;
     }
 
     /// The server-reflexive address `mapped`, as one of this end's candidates, based on `host`.
@@ -699,6 +911,18 @@ impl State {
             self.agent.handle_timeout(now);
         }
         while let Some(transmit) = self.agent.poll_transmit() {
+            // Where each of its checks went, for its answer (`State::admits`).
+            if let Some(id) = transmit
+                .contents
+                .get(8..20)
+                .filter(|_| transmit.contents.starts_with(&[0x00, 0x01]))
+                .and_then(|id| <[u8; 12]>::try_from(id).ok())
+            {
+                if self.checks.len() >= CHECKS_KEPT {
+                    self.checks.pop_front();
+                }
+                self.checks.push_back((id, transmit.destination));
+            }
             if Some(transmit.source) == self.relayed {
                 if let Some(relay) = self.relay.as_mut() {
                     relay.send(transmit.destination, &transmit.contents, now);
@@ -720,7 +944,23 @@ impl State {
                 ..
             } = event
             {
-                self.nominated = Some((source, destination));
+                self.nominating = Some((source, destination));
+            }
+        }
+        // ⛔ A pair is followed only once a check this end sent on it has been answered: at the
+        // shack, the controlled end, the agent follows whatever a nominating check names, though
+        // nothing answered there (`is` 0.11.1, its `evaluate_nomination`); at this computer it
+        // nominates only such a pair.
+        if let Some((_, theirs)) = self.nominating {
+            if self.agent.has_viable_remote_candidate(theirs) {
+                self.nominated = self.nominating.take();
+                self.answered = now;
+                // Once connected, this computer checks its pair often enough that a live road
+                // is never taken for a silent one ([`IceRoad::stalled`]).
+                if !self.connected && self.agent.controlling() {
+                    self.agent.set_max_stun_rto(CONSENT_EVERY);
+                }
+                self.connected = true;
             }
         }
         let (ours, theirs) = self.nominated?;
@@ -743,6 +983,8 @@ impl State {
 pub struct Counter {
     socket: UdpSocket,
     heard: std::sync::atomic::AtomicUsize,
+    /// Only datagrams carrying these bytes are counted ([`Counter::naming`]).
+    naming: Option<Vec<u8>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -756,6 +998,18 @@ impl Counter {
         Self {
             socket,
             heard: Default::default(),
+            naming: None,
+        }
+    }
+
+    /// A counter that counts only the checks of a session whose offer gave `ufrag`: a check's
+    /// USERNAME carries it in the clear (`<their ufrag>:<checker's ufrag>`, RFC 8445 7.2.2). Its
+    /// port was another socket's a moment ago, and a check still on its way to that socket, from
+    /// another session in the process or on the machine, lands here; it names another ufrag.
+    pub fn naming(ip: IpAddr, ufrag: &str) -> Self {
+        Self {
+            naming: Some(ufrag.as_bytes().to_vec()),
+            ..Self::on(ip)
         }
     }
 
@@ -778,8 +1032,15 @@ impl Counter {
     pub fn heard(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let mut buffer = [0u8; 2048];
-        while self.socket.recv_from(&mut buffer).is_ok() {
-            self.heard.fetch_add(1, Relaxed);
+        while let Ok((n, _)) = self.socket.recv_from(&mut buffer) {
+            let ours = self.naming.as_ref().is_none_or(|ufrag| {
+                buffer[..n]
+                    .windows(ufrag.len())
+                    .any(|window| window == ufrag.as_slice())
+            });
+            if ours {
+                self.heard.fetch_add(1, Relaxed);
+            }
         }
         self.heard.load(Relaxed)
     }
@@ -1419,6 +1680,53 @@ mod tests {
         );
     }
 
+    /// ⛔ Restarts never grow what the relay renews: each restart lets the other end name up to
+    /// [`CANDIDATES`] new addresses, each given a permission and a channel at the TURN server, and
+    /// those of the generation before are let go as the road restarts (kept, unrenewed, until they
+    /// lapse), so after any number of restarts the relay renews at most one generation's worth
+    /// (and the old pair's peer). A
+    /// computer relayed only, its relayed address allocated, restarted twelve times, each time
+    /// given eight fresh addresses. CONTROL: each generation's eight are taken and permitted.
+    #[test]
+    fn restarts_never_grow_the_relays_permissions_or_channels() {
+        let turn = StandIn::start("road", "throwaway-password");
+        let road = IceRoad::bind(
+            loopback(),
+            Role::Computer,
+            Gather {
+                direct: false,
+                stun: None,
+                relay: Some(Relay {
+                    server: turn.address,
+                    username: "road".into(),
+                    password: "throwaway-password".into(),
+                }),
+            },
+            TICK,
+        )
+        .unwrap();
+        assert!(road.answer(&offer_naming(Vec::new())));
+        let road = Driven::new(road);
+        let started = Instant::now();
+        while turn.seen().allocations == 0 && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(turn.seen().allocations, 1, "premise: the relayed address");
+        let held = || lock(&road.road.state).relay.as_ref().map(Turn::held);
+        for round in 1..=12u8 {
+            road.road.restart_at(Instant::now()).expect("a new offer");
+            let lines = (1..=CANDIDATES)
+                .map(|n| format!("candidate:{n} 1 udp 2130706431 127.0.{round}.{n} 9 typ host"))
+                .collect();
+            assert!(road.road.answer(&offer_naming(lines)));
+            assert_eq!(
+                held(),
+                Some((CANDIDATES, CANDIDATES)),
+                "after restart {round}: (permissions, channels) kept"
+            );
+        }
+    }
+
     /// `(probed though refused, refused though taken)` for an internet road, by address.
     fn misread(refused: &[&str], taken: &[&str]) -> (Vec<String>, Vec<String>) {
         let reaches = |at: &&str| Reach::Internet.reaches(at.parse().unwrap());
@@ -1701,6 +2009,1046 @@ mod tests {
                 3
             ),
             "(the road's peers, how many it took, how many it refused)"
+        );
+    }
+
+    // ----- Malformed and replayed checks -----
+
+    /// A Binding error response under transaction `id` whose first attribute is
+    /// MESSAGE-INTEGRITY: `is` 0.11.1 parses it, then panics verifying it.
+    fn integrity_first(id: &[u8; 12]) -> Vec<u8> {
+        turn::Writer::new(0x001, turn::Class::Error, id).finish(Some(b"no key is needed"))
+    }
+
+    /// A check as the other end signs one: under `ufrag`s `theirs:ours` and `key`, from the
+    /// controlling end (this computer) unless `controlled`, nominating when `nominate`.
+    fn check_as(theirs: &str, ours: &str, key: &str, nominate: bool, id: [u8; 12]) -> Vec<u8> {
+        signed_check(theirs, ours, key, nominate, false, id)
+    }
+
+    fn signed_check(
+        theirs: &str,
+        ours: &str,
+        key: &str,
+        nominate: bool,
+        controlled: bool,
+        id: [u8; 12],
+    ) -> Vec<u8> {
+        let mut check = turn::Writer::new(0x001, turn::Class::Request, &id)
+            .attribute(0x0006, format!("{theirs}:{ours}").as_bytes())
+            .attribute(0x0024, &1_862_270_975u32.to_be_bytes());
+        if nominate {
+            check = check.attribute(0x0025, &[]);
+        }
+        let role = if controlled { 0x8029 } else { 0x802A };
+        check
+            .attribute(role, &7u64.to_be_bytes())
+            .finish(Some(key.as_bytes()))
+    }
+
+    /// The other end's peer-reflexive candidates at `road`.
+    fn peer_reflexive(road: &IceRoad) -> usize {
+        lock(&road.state)
+            .agent
+            .remote_candidates()
+            .filter(|c| c.kind() == is::CandidateKind::PeerReflexive)
+            .count()
+    }
+
+    /// ⛔ A STUN message whose first attribute is MESSAGE-INTEGRITY never reaches the agent, from a
+    /// stranger or from the other end's own address: the shack's own check is seen on the path, and
+    /// an error response to it, carrying its transaction id and that shape, reaches the shack's
+    /// socket from both. The road's thread reads on. PREMISE: `is` panics verifying that message
+    /// (the fuzz's own crashing input, and this one).
+    #[test]
+    fn a_stun_message_with_its_integrity_first_never_reaches_the_agent() {
+        let fuzzed = "011100202112a442f3f442b22b6834a9785f7e430008001498f89100e2984820b4ef6c\
+                      5545338c0581fd02b4802800044cadb2aa";
+        let fuzzed: Vec<u8> = (0..fuzzed.len() / 2)
+            .map(|i| u8::from_str_radix(&fuzzed[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        for premise in [fuzzed, integrity_first(&[7; 12])] {
+            let message = StunMessage::parse(&premise).expect("premise: it parses");
+            let verified = std::panic::catch_unwind(|| message.verify(b"key", |_, _| [0; 20]));
+            assert!(verified.is_err(), "premise: `is` panics verifying it");
+        }
+
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        assert!(shack.answer(&computer.offer()));
+        computer
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut buffer = [0u8; 2048];
+        let started = Instant::now();
+        let id: [u8; 12] = loop {
+            assert!(started.elapsed() < Duration::from_secs(3), "no check");
+            let _ = shack.recv(&mut buffer);
+            if let Ok((n, _)) = computer.socket.recv_from(&mut buffer) {
+                if StunMessage::parse(&buffer[..n]).is_ok_and(|m| m.is_binding_request()) {
+                    break buffer[8..20].try_into().unwrap();
+                }
+            }
+        };
+        let stranger = UdpSocket::bind(loopback()).unwrap();
+        stranger
+            .send_to(&integrity_first(&id), shack.host())
+            .unwrap();
+        computer
+            .socket
+            .send_to(&integrity_first(&id), shack.host())
+            .unwrap();
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..40 {
+                let _ = shack.recv(&mut buffer);
+            }
+        }));
+        assert!(read.is_ok(), "the road's thread panicked");
+    }
+
+    /// The shack's road, given an offer under [`offer_naming`]'s credentials naming no candidate,
+    /// with no thread: a test hands it packets from any source (`State::take`) and drives it.
+    fn shack_alone() -> (IceRoad, String) {
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        assert!(shack.answer(&offer_naming(Vec::new())));
+        let ufrag = shack.offer().ufrag;
+        (shack, ufrag)
+    }
+
+    /// `packet` from `from` at `road`, then driven, as its thread does.
+    fn hand(road: &IceRoad, packet: &[u8], from: SocketAddr) -> Option<usize> {
+        let mut buffer = [0u8; 2048];
+        buffer[..packet.len()].copy_from_slice(packet);
+        let now = Instant::now();
+        let mut state = lock(&road.state);
+        let heard = state.take(&mut buffer, packet.len(), from, road.host, now);
+        let route = state.drive(&road.socket, road.host, now);
+        drop(state);
+        *lock(&road.route) = route;
+        heard
+    }
+
+    /// ⛔ One check, replayed from many addresses, makes at most [`CANDIDATES`] peer-reflexive
+    /// candidates: a check signed as the other end signs one reaches the shack from 200 addresses
+    /// in turn. CONTROL: the first is answered.
+    #[test]
+    fn one_check_replayed_from_many_addresses_makes_few_candidates() {
+        let (shack, ufrag) = shack_alone();
+        let pwd = shack.offer().pwd;
+        let check = check_as(&ufrag, "0011223344556677", &pwd, false, [3; 12]);
+        let first = UdpSocket::bind(loopback()).unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        hand(&shack, &check, first.local_addr().unwrap());
+        let mut buffer = [0u8; 512];
+        let (n, _) = first.recv_from(&mut buffer).expect("CONTROL: answered");
+        assert!(StunMessage::parse(&buffer[..n]).is_ok_and(|m| m.is_successful_binding_response()));
+        for i in 1..200u16 {
+            let from = SocketAddr::new(Ipv4Addr::new(127, 0, 1, 1).into(), 20_000 + i);
+            hand(&shack, &check, from);
+        }
+        assert_eq!(peer_reflexive(&shack), CANDIDATES);
+    }
+
+    /// ⛔ A nomination is followed only once this end's own check to it has been answered: a
+    /// nominating check from a socket that never answers the shack's checks selects nothing.
+    /// CONTROL, the path a computer behind a NAT that maps each destination apart takes (its
+    /// address known to the shack only by its checks): once that socket answers, under the other
+    /// end's password, the shack's pair is it.
+    #[test]
+    fn a_nomination_is_followed_only_once_this_ends_own_check_is_answered() {
+        let (shack, ufrag) = shack_alone();
+        let pwd = shack.offer().pwd;
+        let peer = UdpSocket::bind(loopback()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let at = peer.local_addr().unwrap();
+        hand(
+            &shack,
+            &check_as(&ufrag, "0011223344556677", &pwd, true, [4; 12]),
+            at,
+        );
+        let mut buffer = [0u8; 2048];
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(400) {
+            let _ = shack.recv(&mut buffer);
+        }
+        assert_eq!(
+            shack.route(),
+            None,
+            "followed a nomination nobody answered at"
+        );
+
+        // CONTROL: the peer answers the shack's checks.
+        let started = Instant::now();
+        while shack.route().is_none() && started.elapsed() < Duration::from_secs(3) {
+            let _ = shack.recv(&mut buffer);
+            while let Ok((n, from)) = peer.recv_from(&mut buffer) {
+                let Ok(message) = StunMessage::parse(&buffer[..n]) else {
+                    continue;
+                };
+                if message.is_binding_request() {
+                    let id: [u8; 12] = buffer[8..20].try_into().unwrap();
+                    let answer = turn::Writer::new(0x001, turn::Class::Success, &id)
+                        .address(0x0020, from)
+                        .finish(Some(b"00112233445566778899aabbccddeeff"));
+                    peer.send_to(&answer, from).unwrap();
+                }
+            }
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at)));
+
+        // And once a pair is selected, a check from any other address is never answered, and is
+        // no candidate.
+        let other = UdpSocket::bind(loopback()).unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let before = peer_reflexive(&shack);
+        hand(
+            &shack,
+            &check_as(&ufrag, "0011223344556677", &pwd, true, [5; 12]),
+            other.local_addr().unwrap(),
+        );
+        assert!(other.recv_from(&mut buffer).is_err(), "answered");
+        assert_eq!(peer_reflexive(&shack), before);
+        assert_eq!(shack.route(), Some(Route::Direct(at)));
+    }
+
+    /// ⛔ At this computer, once a pair is selected, a check from any address the shack's
+    /// candidates do not name is never answered and is no candidate: the computer is never
+    /// rebound, and a check relayed by someone who replayed one is not answered here. CONTROL:
+    /// before a pair is selected, the same check is answered.
+    #[test]
+    fn this_computer_takes_no_new_address_once_it_has_its_pair() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        assert!(computer.answer(&offer_naming(Vec::new())));
+        let ours = computer.offer();
+        let check = |id| signed_check(&ours.ufrag, "0011223344556677", &ours.pwd, false, true, id);
+        let mut buffer = [0u8; 512];
+        let stranger = UdpSocket::bind(loopback()).unwrap();
+        stranger
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        hand(&computer, &check([6; 12]), stranger.local_addr().unwrap());
+        assert!(stranger.recv_from(&mut buffer).is_ok(), "CONTROL: answered");
+        assert_eq!(peer_reflexive(&computer), 1, "CONTROL: a candidate");
+
+        lock(&computer.state).nominated = Some((computer.host(), stranger.local_addr().unwrap()));
+        let later = UdpSocket::bind(loopback()).unwrap();
+        later
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        hand(&computer, &check([7; 12]), later.local_addr().unwrap());
+        assert!(later.recv_from(&mut buffer).is_err(), "answered");
+        assert_eq!(peer_reflexive(&computer), 1, "a candidate");
+    }
+
+    /// One road's turn on simulated time, as `IceRoad::recv` takes it, with every packet waiting on
+    /// its socket; and what arrived, as an observer on the path sees it.
+    fn pump(road: &IceRoad, now: Instant, tap: &mut Vec<Vec<u8>>) {
+        let mut buffer = [0u8; 2048];
+        while let Ok((n, from)) = road.socket.recv_from(&mut buffer) {
+            tap.push(buffer[..n].to_vec());
+            let _ = lock(&road.state).take(&mut buffer, n, from, road.host, now);
+        }
+        let route = lock(&road.state).drive(&road.socket, road.host, now);
+        *lock(&road.route) = route;
+    }
+
+    /// ⛔ A nominating check replayed from another address never moves the shack's pair: the two
+    /// ends pair with this computer known to the shack by a server-reflexive candidate (as behind
+    /// a NAT), an observer on the path captures this computer's nominating check and replays it
+    /// from an address of its own. The shack's pair stays this computer's, its datagrams are still
+    /// the ones heard, the observer's are not, and nothing the shack sends reaches the observer.
+    #[test]
+    fn a_replayed_nomination_from_another_address_never_moves_the_pair() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        for road in [&computer, &shack] {
+            road.socket.set_nonblocking(true).unwrap();
+        }
+        let at_computer = computer.host();
+        let mut offer = computer.offer();
+        offer.candidates = vec![format!(
+            "candidate:2 1 udp {} {} {} typ srflx raddr 10.0.0.2 rport 5000",
+            (100u32 << 24) | (65535 << 8) | 255,
+            at_computer.ip(),
+            at_computer.port()
+        )];
+        assert!(shack.answer(&offer) && computer.answer(&shack.offer()));
+        let nominating = |p: &Vec<u8>| {
+            StunMessage::parse(p).is_ok_and(|m| m.is_binding_request() && m.use_candidate())
+        };
+        let mut now = Instant::now();
+        let mut taps = Vec::new();
+        let started = Instant::now();
+        while !(shack.route().is_some() && taps.iter().any(nominating)) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never paired");
+            now += Duration::from_millis(10);
+            std::thread::sleep(Duration::from_millis(1));
+            pump(&computer, now, &mut Vec::new());
+            pump(&shack, now, &mut taps);
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at_computer)));
+        let captured = taps.into_iter().find(nominating).unwrap();
+        let before = peer_reflexive(&shack);
+
+        let observer = UdpSocket::bind(loopback()).unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let at_observer = observer.local_addr().unwrap();
+        for _ in 0..3 {
+            observer.send_to(&captured, shack.host()).unwrap();
+            for _ in 0..200 {
+                now += Duration::from_millis(20);
+                std::thread::sleep(Duration::from_micros(200));
+                pump(&computer, now, &mut Vec::new());
+                pump(&shack, now, &mut Vec::new());
+                assert_eq!(
+                    shack.route(),
+                    Some(Route::Direct(at_computer)),
+                    "the pair moved"
+                );
+            }
+        }
+        assert_eq!(
+            peer_reflexive(&shack),
+            before,
+            "the observer is a candidate"
+        );
+        let datagram = [1u8, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 9];
+        let heard = |from| {
+            let mut buffer = [0u8; 64];
+            buffer[..datagram.len()].copy_from_slice(&datagram);
+            lock(&shack.state).take(&mut buffer, datagram.len(), from, shack.host, now)
+        };
+        assert_eq!(
+            (heard(at_computer), heard(at_observer)),
+            (Some(datagram.len()), None),
+            "(heard from this computer, from the observer)"
+        );
+        assert!(shack.send(b"\x01to-the-computer"));
+        std::thread::sleep(Duration::from_millis(20));
+        let mut buffer = [0u8; 2048];
+        while let Ok((n, _)) = observer.recv_from(&mut buffer) {
+            assert_ne!(
+                &buffer[..n],
+                b"\x01to-the-computer",
+                "it reached the observer"
+            );
+        }
+    }
+
+    /// ⛔ A rebinding after selection is refused, and the road fails safe: this computer is known to
+    /// the shack as a server-reflexive N1, a forwarding "NAT" carries both ways, and after the pair
+    /// is selected the mapping moves to N2, so the shack sees this computer's checks and datagrams
+    /// from N2 and what it sends to N1 is lost. The shack never moves to N2 (an onlooker could
+    /// otherwise forge its way there) and hears nothing from N2: the road falls silent, so the
+    /// station's presence lapses and transmit halts, as for any silent road, and the command link's
+    /// Stop is untouched. Restarting ICE over the link is how such a road will recover.
+    #[test]
+    fn a_rebinding_after_selection_is_refused_and_the_road_fails_safe() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        let front = UdpSocket::bind(loopback()).unwrap(); // the shack, as this computer sees it
+        let n1 = UdpSocket::bind(loopback()).unwrap(); // this computer's first public mapping
+        let n2 = UdpSocket::bind(loopback()).unwrap(); // and after it rebinds
+        for socket in [&computer.socket, &shack.socket, &front, &n1, &n2] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let line = |kind: &str, at: SocketAddr, preference: u32| {
+            let related = if kind == "srflx" {
+                " raddr 10.0.0.2 rport 5000"
+            } else {
+                ""
+            };
+            format!(
+                "candidate:{preference} 1 udp {} {} {} typ {kind}{related}",
+                (preference << 24) | (65535 << 8) | 255,
+                at.ip(),
+                at.port()
+            )
+        };
+        let (at_n1, at_n2) = (n1.local_addr().unwrap(), n2.local_addr().unwrap());
+        let mut to_shack = computer.offer();
+        to_shack.candidates = vec![line("srflx", at_n1, 100)];
+        let mut to_computer = shack.offer();
+        to_computer.candidates = vec![line("host", front.local_addr().unwrap(), 126)];
+        assert!(shack.answer(&to_shack) && computer.answer(&to_computer));
+        let mut buffer = [0u8; 2048];
+        let mut step = |now: Instant, rebound: bool| {
+            pump(&computer, now, &mut Vec::new());
+            let mapping = if rebound { &n2 } else { &n1 };
+            while let Ok((n, _)) = front.recv_from(&mut buffer) {
+                let _ = mapping.send_to(&buffer[..n], shack.host());
+            }
+            pump(&shack, now, &mut Vec::new());
+            while let Ok((n, _)) = mapping.recv_from(&mut buffer) {
+                let _ = front.send_to(&buffer[..n], computer.host());
+            }
+            if rebound {
+                while n1.recv_from(&mut buffer).is_ok() {}
+            }
+        };
+        let mut now = Instant::now();
+        let started = Instant::now();
+        while shack.route().is_none() || computer.route().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never paired");
+            now += Duration::from_millis(10);
+            std::thread::sleep(Duration::from_micros(300));
+            step(now, false);
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at_n1)));
+        for _ in 0..500 {
+            now += Duration::from_millis(20);
+            std::thread::sleep(Duration::from_micros(300));
+            step(now, true);
+            assert_eq!(shack.route(), Some(Route::Direct(at_n1)), "the pair moved");
+        }
+        assert_eq!(peer_reflexive(&shack), 0, "N2 is a candidate");
+        let datagram = [1u8, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 9];
+        let mut buffer = [0u8; 64];
+        buffer[..datagram.len()].copy_from_slice(&datagram);
+        assert_eq!(
+            lock(&shack.state).take(&mut buffer, datagram.len(), at_n2, shack.host, now),
+            None,
+            "a datagram from N2 was heard"
+        );
+    }
+
+    /// An observer captures this computer's nominating check once the two ends are paired (this
+    /// computer known to the shack as server-reflexive), replays it to the shack from its own
+    /// address, and gets the shack's checks to that address answered by this computer itself:
+    /// relayed to this computer from the observer's address, or, when `forged`, handed to this
+    /// computer as if from the shack's own address, with every answer passed back to the shack.
+    /// The shack's pair at the end.
+    fn hijacked(forged: bool, restarted: bool) -> (Option<Route>, SocketAddr) {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        for road in [&computer, &shack] {
+            road.socket.set_nonblocking(true).unwrap();
+        }
+        let at_computer = computer.host();
+        let mut offer = computer.offer();
+        offer.candidates = vec![format!(
+            "candidate:2 1 udp {} {} {} typ srflx raddr 10.0.0.2 rport 5000",
+            (100u32 << 24) | (65535 << 8) | 255,
+            at_computer.ip(),
+            at_computer.port()
+        )];
+        assert!(shack.answer(&offer) && computer.answer(&shack.offer()));
+        let nominating = |p: &Vec<u8>| {
+            StunMessage::parse(p).is_ok_and(|m| m.is_binding_request() && m.use_candidate())
+        };
+        let mut now = Instant::now();
+        let mut taps = Vec::new();
+        let started = Instant::now();
+        while !(shack.route().is_some() && taps.iter().any(nominating)) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never paired");
+            now += Duration::from_millis(10);
+            std::thread::sleep(Duration::from_millis(1));
+            pump(&computer, now, &mut Vec::new());
+            pump(&shack, now, &mut taps);
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at_computer)));
+        if restarted {
+            // Restarted over the link, and paired again: the check captured is one of the new
+            // credentials'.
+            restart_over_the_link(&computer, &shack, now, Some(offer.candidates.clone()), None);
+            taps.clear();
+            let started = Instant::now();
+            while !(shack.route().is_some() && taps.iter().any(nominating)) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "never paired again"
+                );
+                now += Duration::from_millis(10);
+                std::thread::sleep(Duration::from_millis(1));
+                pump(&computer, now, &mut Vec::new());
+                pump(&shack, now, &mut taps);
+            }
+            assert_eq!(shack.route(), Some(Route::Direct(at_computer)));
+        }
+        let captured = taps.into_iter().find(nominating).unwrap();
+        let observer = UdpSocket::bind(loopback()).unwrap();
+        observer.set_nonblocking(true).unwrap();
+        observer.send_to(&captured, shack.host()).unwrap();
+        let mut buffer = [0u8; 2048];
+        let mut relayed = 0;
+        for _ in 0..600 {
+            now += Duration::from_millis(20);
+            std::thread::sleep(Duration::from_micros(300));
+            pump(&computer, now, &mut Vec::new());
+            pump(&shack, now, &mut Vec::new());
+            while let Ok((n, _)) = observer.recv_from(&mut buffer) {
+                let Ok(message) = StunMessage::parse(&buffer[..n]) else {
+                    continue;
+                };
+                if message.is_binding_request() {
+                    relayed += 1;
+                    if forged {
+                        let mut copy = buffer;
+                        let _ = lock(&computer.state).take(
+                            &mut copy,
+                            n,
+                            shack.host(),
+                            computer.host,
+                            now,
+                        );
+                    } else {
+                        observer.send_to(&buffer[..n], at_computer).unwrap();
+                    }
+                } else if message.is_successful_binding_response() {
+                    observer.send_to(&buffer[..n], shack.host()).unwrap();
+                }
+            }
+        }
+        assert_eq!(relayed, 0, "the shack checked the observer's address");
+        (shack.route(), at_computer)
+    }
+
+    /// ⛔ A replayed nomination whose checks the observer relays to this computer and back never
+    /// moves the shack's pair: this computer never answers a check from a new address once it has
+    /// its pair.
+    #[test]
+    fn a_replayed_nomination_relayed_to_this_computer_never_moves_the_pair() {
+        let (route, at_computer) = hijacked(false, false);
+        assert_eq!(route, Some(Route::Direct(at_computer)), "hijacked");
+    }
+
+    /// ⛔ The same, on roads restarted over the link and paired again: a restart gives a replayed
+    /// nomination no way in.
+    #[test]
+    fn after_a_restart_a_replayed_nomination_relayed_to_this_computer_never_moves_the_pair() {
+        let (route, at_computer) = hijacked(false, true);
+        assert_eq!(route, Some(Route::Direct(at_computer)), "hijacked");
+    }
+
+    /// ⛔ A replayed nomination whose check reaches this computer under the shack's own address
+    /// (a forged source) never moves the shack's pair: this computer's answer goes to the shack,
+    /// not from where the shack's check went, and an answer is taken only from where its check
+    /// went (RFC 8445 §7.2.5.2.1), which `is` 0.11.1 does not ask.
+    #[test]
+    fn a_replayed_nomination_answered_under_a_forged_source_never_moves_the_pair() {
+        let (route, at_computer) = hijacked(true, false);
+        assert_eq!(route, Some(Route::Direct(at_computer)), "hijacked");
+    }
+
+    /// ⛔ The same, on roads restarted over the link and paired again.
+    #[test]
+    fn after_a_restart_a_replayed_nomination_answered_under_a_forged_source_never_moves_the_pair() {
+        let (route, at_computer) = hijacked(true, true);
+        assert_eq!(route, Some(Route::Direct(at_computer)), "hijacked");
+    }
+
+    /// ⛔ An onlooker on this computer's network, who sees its traffic and can forge a source
+    /// address but drops nothing, never moves the shack's pair: it replays a captured nominating
+    /// check to the shack from its own address X, hands any check the shack sends to X on to this
+    /// computer under the shack's own address, and re-sends from X a copy of each answer it sees
+    /// this computer send the shack. Once a pair is selected, neither end takes a new address, so
+    /// the shack never checks X.
+    #[test]
+    fn an_onlooker_forging_and_copying_answers_never_moves_the_pair() {
+        onlooker(false);
+    }
+
+    /// ⛔ The same, on roads restarted over the link and paired again.
+    #[test]
+    fn after_a_restart_an_onlooker_forging_and_copying_answers_never_moves_the_pair() {
+        onlooker(true);
+    }
+
+    fn onlooker(restarted: bool) {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        for road in [&computer, &shack] {
+            road.socket.set_nonblocking(true).unwrap();
+        }
+        let at_computer = computer.host();
+        let mut offer = computer.offer();
+        offer.candidates = vec![format!(
+            "candidate:2 1 udp {} {} {} typ srflx raddr 10.0.0.2 rport 5000",
+            (100u32 << 24) | (65535 << 8) | 255,
+            at_computer.ip(),
+            at_computer.port()
+        )];
+        assert!(shack.answer(&offer) && computer.answer(&shack.offer()));
+        let nominating = |p: &Vec<u8>| {
+            StunMessage::parse(p).is_ok_and(|m| m.is_binding_request() && m.use_candidate())
+        };
+        let mut now = Instant::now();
+        let mut taps = Vec::new();
+        let started = Instant::now();
+        while !(shack.route().is_some() && taps.iter().any(nominating)) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never paired");
+            now += Duration::from_millis(10);
+            std::thread::sleep(Duration::from_millis(1));
+            pump(&computer, now, &mut Vec::new());
+            pump(&shack, now, &mut taps);
+        }
+        if restarted {
+            restart_over_the_link(&computer, &shack, now, Some(offer.candidates.clone()), None);
+            taps.clear();
+            let started = Instant::now();
+            while !(shack.route().is_some() && taps.iter().any(nominating)) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "never paired again"
+                );
+                now += Duration::from_millis(10);
+                std::thread::sleep(Duration::from_millis(1));
+                pump(&computer, now, &mut Vec::new());
+                pump(&shack, now, &mut taps);
+            }
+        }
+        let captured = taps.into_iter().find(nominating).unwrap();
+        let observer = UdpSocket::bind(loopback()).unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let at_observer = observer.local_addr().unwrap();
+        observer.send_to(&captured, shack.host()).unwrap();
+        let mut buffer = [0u8; 2048];
+        let mut forwarded: Vec<[u8; 12]> = Vec::new();
+        for _ in 0..600 {
+            now += Duration::from_millis(20);
+            std::thread::sleep(Duration::from_micros(300));
+            pump(&computer, now, &mut Vec::new());
+            // The shack's socket, the onlooker seeing what reaches it.
+            while let Ok((n, from)) = shack.socket.recv_from(&mut buffer) {
+                let answer = from == at_computer
+                    && StunMessage::parse(&buffer[..n])
+                        .is_ok_and(|m| m.is_successful_binding_response())
+                    && forwarded.iter().any(|id| id[..] == buffer[8..20]);
+                if answer {
+                    observer.send_to(&buffer[..n], shack.host()).unwrap();
+                }
+                let _ = lock(&shack.state).take(&mut buffer, n, from, shack.host, now);
+            }
+            let route = lock(&shack.state).drive(&shack.socket, shack.host, now);
+            *lock(&shack.route) = route;
+            while let Ok((n, _)) = observer.recv_from(&mut buffer) {
+                if StunMessage::parse(&buffer[..n]).is_ok_and(|m| m.is_binding_request()) {
+                    forwarded.push(buffer[8..20].try_into().unwrap());
+                    let mut copy = buffer;
+                    let _ =
+                        lock(&computer.state).take(&mut copy, n, shack.host(), computer.host, now);
+                }
+            }
+            assert_ne!(shack.route(), Some(Route::Direct(at_observer)), "hijacked");
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at_computer)));
+        assert!(
+            forwarded.is_empty(),
+            "the shack checked the onlooker's address"
+        );
+    }
+
+    /// ⛔ An answer is taken only from where this end sent that check (RFC 8445 §7.2.5.2.1, which
+    /// `is` 0.11.1 does not ask): this computer checks two of the other end's candidates, R1 and
+    /// R2, and a correctly signed answer to its check to R1 arrives from R2 — the pair to R1 is
+    /// not made good by it. CONTROL: the same answer from R1 is.
+    #[test]
+    fn an_answer_from_anywhere_but_where_its_check_went_is_not_taken() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let (r1, r2) = (
+            UdpSocket::bind(loopback()).unwrap(),
+            UdpSocket::bind(loopback()).unwrap(),
+        );
+        r1.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let (at_r1, at_r2) = (r1.local_addr().unwrap(), r2.local_addr().unwrap());
+        let host = |at: SocketAddr| {
+            format!(
+                "candidate:1 1 udp 2130706431 {} {} typ host",
+                at.ip(),
+                at.port()
+            )
+        };
+        assert!(computer.answer(&offer_naming(vec![host(at_r1), host(at_r2)])));
+        let mut buffer = [0u8; 2048];
+        let started = Instant::now();
+        let id: [u8; 12] = loop {
+            assert!(started.elapsed() < Duration::from_secs(3), "no check to R1");
+            let _ = computer.recv(&mut buffer);
+            if let Ok((n, _)) = r1.recv_from(&mut buffer) {
+                if StunMessage::parse(&buffer[..n]).is_ok_and(|m| m.is_binding_request()) {
+                    break buffer[8..20].try_into().unwrap();
+                }
+            }
+        };
+        let answer = turn::Writer::new(0x001, turn::Class::Success, &id)
+            .address(0x0020, computer.host())
+            .finish(Some(b"00112233445566778899aabbccddeeff"));
+        let viable = |computer: &IceRoad| {
+            lock(&computer.state)
+                .agent
+                .has_viable_remote_candidate(at_r1)
+        };
+        r2.send_to(&answer, computer.host()).unwrap();
+        for _ in 0..40 {
+            let _ = computer.recv(&mut buffer);
+        }
+        assert!(
+            !viable(&computer),
+            "an answer from R2 made the pair to R1 good"
+        );
+        // CONTROL.
+        r1.send_to(&answer, computer.host()).unwrap();
+        for _ in 0..40 {
+            let _ = computer.recv(&mut buffer);
+        }
+        assert!(
+            viable(&computer),
+            "CONTROL: the answer from R1 was not taken"
+        );
+    }
+
+    // ----- Restarting over the link -----
+
+    /// Both roads restarted as the link carries it: this computer's `restart` with its new offer
+    /// (its candidates as `to_shack` names them, when it does), the shack's restart and its new
+    /// offer back in the `restarted` (as `to_computer` names them, when it does), each end taking
+    /// the other's.
+    fn restart_over_the_link(
+        computer: &IceRoad,
+        shack: &IceRoad,
+        now: Instant,
+        to_shack: Option<Vec<String>>,
+        to_computer: Option<Vec<String>>,
+    ) {
+        let mut asked = computer.restart_at(now).expect("the computer's new offer");
+        if let Some(candidates) = to_shack {
+            asked.candidates = candidates;
+        }
+        let mut answered = shack.restart_at(now).expect("the shack's new offer");
+        if let Some(candidates) = to_computer {
+            answered.candidates = candidates;
+        }
+        assert!(shack.answer(&asked) && computer.answer(&answered));
+    }
+
+    /// ★ A rebinding is recovered by a restart over the link, within three seconds: this computer
+    /// is known to the shack as a server-reflexive N1 behind a forwarding "NAT", and the two pair.
+    /// CONTROL: for three seconds after, carrying nothing, the road is never taken for a silent one
+    /// (this computer checks its pair every half second and the shack answers). Then the mapping
+    /// moves to N2: the shack refuses N2 (as it must, `a_rebinding_after_selection_is_refused_*`),
+    /// so this computer hears no answer, finds the road stalled after 1.5 s, and the two restart
+    /// as the link carries it (this computer still naming its stale N1). The shack learns N2 from
+    /// this computer's first check under the new credentials and pairs there, through its own
+    /// answered check; a datagram from N2 is then heard, and one from N1 is not.
+    #[test]
+    fn a_rebinding_is_recovered_by_a_restart_over_the_link_within_three_seconds() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let shack = IceRoad::bind(loopback(), Role::Shack, host_only(), TICK).unwrap();
+        let front = UdpSocket::bind(loopback()).unwrap(); // the shack, as this computer sees it
+        let n1 = UdpSocket::bind(loopback()).unwrap(); // this computer's first public mapping
+        let n2 = UdpSocket::bind(loopback()).unwrap(); // and after it rebinds
+        for socket in [&computer.socket, &shack.socket, &front, &n1, &n2] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let line = |kind: &str, at: SocketAddr, preference: u32| {
+            let related = if kind == "srflx" {
+                " raddr 10.0.0.2 rport 5000"
+            } else {
+                ""
+            };
+            format!(
+                "candidate:{preference} 1 udp {} {} {} typ {kind}{related}",
+                (preference << 24) | (65535 << 8) | 255,
+                at.ip(),
+                at.port()
+            )
+        };
+        let (at_n1, at_n2, at_front) = (
+            n1.local_addr().unwrap(),
+            n2.local_addr().unwrap(),
+            front.local_addr().unwrap(),
+        );
+        let (to_shack, to_computer) = (
+            vec![line("srflx", at_n1, 100)],
+            vec![line("host", at_front, 126)],
+        );
+        let mut asked = computer.offer();
+        asked.candidates = to_shack.clone();
+        let mut answered = shack.offer();
+        answered.candidates = to_computer.clone();
+        assert!(shack.answer(&asked) && computer.answer(&answered));
+        let mut buffer = [0u8; 2048];
+        let mut step = |now: Instant, rebound: bool| {
+            pump(&computer, now, &mut Vec::new());
+            let mapping = if rebound { &n2 } else { &n1 };
+            while let Ok((n, _)) = front.recv_from(&mut buffer) {
+                let _ = mapping.send_to(&buffer[..n], shack.host());
+            }
+            pump(&shack, now, &mut Vec::new());
+            while let Ok((n, _)) = mapping.recv_from(&mut buffer) {
+                let _ = front.send_to(&buffer[..n], computer.host());
+            }
+            if rebound {
+                while n1.recv_from(&mut buffer).is_ok() {}
+            }
+        };
+        let mut now = Instant::now();
+        let started = Instant::now();
+        while shack.route().is_none() || computer.route().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never paired");
+            now += Duration::from_millis(10);
+            std::thread::sleep(Duration::from_micros(300));
+            step(now, false);
+        }
+        assert_eq!(shack.route(), Some(Route::Direct(at_n1)));
+        // CONTROL: a live road carrying nothing is never stalled.
+        for _ in 0..150 {
+            now += Duration::from_millis(20);
+            std::thread::sleep(Duration::from_micros(300));
+            step(now, false);
+            assert!(
+                !computer.stalled(now),
+                "a live road was taken for a silent one"
+            );
+        }
+
+        let rebound = now;
+        let mut restarted = None;
+        while shack.route() != Some(Route::Direct(at_n2))
+            || computer.route() != Some(Route::Direct(at_front))
+        {
+            assert!(
+                now - rebound <= Duration::from_secs(3),
+                "not recovered within 3 s (restarted after {:?})",
+                restarted.map(|at: Instant| at - rebound)
+            );
+            now += Duration::from_millis(20);
+            std::thread::sleep(Duration::from_micros(300));
+            step(now, true);
+            if restarted.is_none() && computer.stalled(now) {
+                restarted = Some(now);
+                assert!(
+                    computer.route().is_some() && shack.route().is_some(),
+                    "a pair was let go before the restart"
+                );
+                restart_over_the_link(
+                    &computer,
+                    &shack,
+                    now,
+                    Some(to_shack.clone()),
+                    Some(to_computer.clone()),
+                );
+                // ⛔ While the roads restart, nothing goes on them.
+                assert_eq!((computer.route(), shack.route()), (None, None));
+                assert!(!computer.send(DATAGRAM) && !shack.send(DATAGRAM));
+            }
+        }
+        // 1.5 s from the last answer, which came up to one consent check before the rebinding.
+        let silent = restarted.expect("restarted") - rebound;
+        assert!(
+            silent >= RESTART_SILENCE - CONSENT_EVERY
+                && silent < RESTART_SILENCE + Duration::from_millis(100),
+            "restarted {silent:?} after the rebinding"
+        );
+        let datagram = [1u8, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 9];
+        let heard = |from| {
+            let mut buffer = [0u8; 64];
+            buffer[..datagram.len()].copy_from_slice(&datagram);
+            lock(&shack.state).take(&mut buffer, datagram.len(), from, shack.host, now)
+        };
+        assert_eq!(
+            (heard(at_n2), heard(at_n1)),
+            (Some(datagram.len()), None),
+            "(heard from N2, from N1)"
+        );
+        assert!(!computer.stalled(now), "stalled once recovered");
+    }
+
+    /// ⛔ A restart forgets the old credentials: a check captured before it, replayed from a new
+    /// address while the road is pairing again (when a new address may still become a candidate),
+    /// is never answered and is no candidate. CONTROL: a check signed under the new credentials,
+    /// from the same address, is answered.
+    #[test]
+    fn a_check_captured_before_a_restart_is_never_answered_after_it() {
+        let (shack, ufrag) = shack_alone();
+        let pwd = shack.offer().pwd;
+        let captured = check_as(&ufrag, "0011223344556677", &pwd, true, [8; 12]);
+        let renewed = shack.restart().expect("the shack's new offer");
+        assert_ne!(
+            (renewed.ufrag.as_str(), renewed.pwd.as_str()),
+            (ufrag.as_str(), pwd.as_str())
+        );
+        assert!(shack.answer(&offer_naming(Vec::new())));
+        let observer = UdpSocket::bind(loopback()).unwrap();
+        observer
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let at = observer.local_addr().unwrap();
+        let mut buffer = [0u8; 512];
+        hand(&shack, &captured, at);
+        assert!(observer.recv_from(&mut buffer).is_err(), "answered");
+        assert_eq!(peer_reflexive(&shack), 0, "a candidate");
+        // CONTROL.
+        let fresh = check_as(
+            &renewed.ufrag,
+            "0011223344556677",
+            &renewed.pwd,
+            false,
+            [9; 12],
+        );
+        hand(&shack, &fresh, at);
+        assert!(observer.recv_from(&mut buffer).is_ok(), "CONTROL: answered");
+    }
+
+    /// ⛔ Only an answer under the other end's credentials, from its end of the pair, keeps a road
+    /// from being taken for a silent one: this computer pairs with R (R answers its check), then
+    /// hears nothing for longer than [`RESTART_SILENCE`]. An answer to a check to R signed with
+    /// another key, from R, leaves it stalled (a stranger cannot hold off a restart); so does a
+    /// correctly signed one from anywhere else; and so does a correctly signed answer to its check
+    /// to R2, another of the other end's candidates (of lower priority, so the pair stays R), from
+    /// R2: the agent takes it, but it is not an answer on the pair. CONTROL: R's next check,
+    /// answered from R and signed, ends it.
+    #[test]
+    fn only_a_signed_answer_from_the_pair_keeps_a_road_from_stalling() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        let (r, other, r2) = (
+            UdpSocket::bind(loopback()).unwrap(),
+            UdpSocket::bind(loopback()).unwrap(),
+            UdpSocket::bind(loopback()).unwrap(),
+        );
+        r.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        r2.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let (at_r, at_r2) = (r.local_addr().unwrap(), r2.local_addr().unwrap());
+        let line = |at: SocketAddr, priority: u32| {
+            format!(
+                "candidate:1 1 udp {priority} {} {} typ host",
+                at.ip(),
+                at.port()
+            )
+        };
+        assert!(computer.answer(&offer_naming(vec![
+            line(at_r, 2_130_706_431),
+            line(at_r2, 1_694_498_815),
+        ])));
+        let key = b"00112233445566778899aabbccddeeff";
+        let answer = |id: &[u8; 12], key: &[u8]| {
+            turn::Writer::new(0x001, turn::Class::Success, id)
+                .address(0x0020, computer.host())
+                .finish(Some(key))
+        };
+        let mut buffer = [0u8; 2048];
+        // The next check this computer sends `socket`'s way.
+        let check_to = |socket: &UdpSocket, buffer: &mut [u8; 2048]| -> [u8; 12] {
+            let started = Instant::now();
+            loop {
+                assert!(started.elapsed() < Duration::from_secs(5), "no check");
+                let _ = computer.recv(buffer);
+                if let Ok((n, _)) = socket.recv_from(buffer) {
+                    if StunMessage::parse(&buffer[..n]).is_ok_and(|m| m.is_binding_request()) {
+                        return buffer[8..20].try_into().unwrap();
+                    }
+                }
+            }
+        };
+        let id2 = check_to(&r2, &mut buffer);
+        let id = check_to(&r, &mut buffer);
+        r.send_to(&answer(&id, key), computer.host()).unwrap();
+        let started = Instant::now();
+        while computer.route() != Some(Route::Direct(at_r)) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "premise: paired with R"
+            );
+            let _ = computer.recv(&mut buffer);
+        }
+        lock(&computer.state).answered =
+            Instant::now() - RESTART_SILENCE - Duration::from_millis(1);
+        assert!(computer.stalled(Instant::now()));
+
+        r.send_to(
+            &answer(&id, b"not-the-other-ends-password-0000"),
+            computer.host(),
+        )
+        .unwrap();
+        other.send_to(&answer(&id, key), computer.host()).unwrap();
+        r2.send_to(&answer(&id2, key), computer.host()).unwrap();
+        for _ in 0..40 {
+            let _ = computer.recv(&mut buffer);
+        }
+        assert!(
+            lock(&computer.state)
+                .agent
+                .has_viable_remote_candidate(at_r2),
+            "premise: the answer from R2 was taken"
+        );
+        assert_eq!(
+            computer.route(),
+            Some(Route::Direct(at_r)),
+            "premise: the pair is R"
+        );
+        assert!(
+            computer.stalled(Instant::now()),
+            "an answer that is not the pair's, signed, held off the restart"
+        );
+        // CONTROL.
+        let next = check_to(&r, &mut buffer);
+        r.send_to(&answer(&next, key), computer.host()).unwrap();
+        for _ in 0..40 {
+            let _ = computer.recv(&mut buffer);
+        }
+        assert!(
+            !computer.stalled(Instant::now()),
+            "CONTROL: the pair's answer was not taken"
+        );
+    }
+
+    /// ⛔ The other end's candidates from before a restart, still on their way on the link, are
+    /// dropped and not counted: a line under its old username fragment, or any line while the
+    /// other end's new credentials are not yet known. The link goes on (`true`). CONTROL: a line
+    /// under the new ones is taken.
+    #[test]
+    fn a_candidate_from_before_a_restart_is_dropped() {
+        let computer = IceRoad::bind(loopback(), Role::Computer, host_only(), TICK).unwrap();
+        assert!(computer.answer(&offer_naming(Vec::new())));
+        let line = |port: u16, ufrag: &str| {
+            format!("candidate:1 1 udp 2130706431 127.0.0.1 {port} typ host ufrag {ufrag}")
+        };
+        computer.restart().expect("a new offer");
+        assert!(computer.add_candidate(&line(40001, "0011223344556677")));
+        let mut renewed = offer_naming(Vec::new());
+        renewed.ufrag = "8899aabbccddeeff".into();
+        assert!(computer.answer(&renewed));
+        assert!(computer.add_candidate(&line(40002, "0011223344556677")));
+        assert_eq!(lock(&computer.state).taken, 0, "an old line was taken");
+        // CONTROL.
+        assert!(computer.add_candidate(&line(40003, "8899aabbccddeeff")));
+        assert_eq!(lock(&computer.state).taken, 1);
+    }
+
+    /// ⛔ No storm of restarts: this computer, its roads stalled at every look for 20 s, restarts
+    /// them once every [`RESTART_EVERY`] and no more; the station takes a restart no sooner than
+    /// [`RESTART_FLOOR`] after the last (and the channel ends a connection that asks sooner).
+    /// CONTROL: a road that is not stalled is never restarted.
+    #[test]
+    fn a_restart_storm_is_paced_at_both_ends() {
+        let start = Instant::now();
+        let mut computer = Restarts::default();
+        let restarted: Vec<Duration> = (0..1000u64)
+            .map(|n| start + Duration::from_millis(20 * n))
+            .filter(|&now| computer.due(true, now))
+            .map(|now| now - start)
+            .collect();
+        assert_eq!(
+            restarted,
+            [0, 5, 10, 15].map(Duration::from_secs).to_vec(),
+            "restarted at"
+        );
+        let mut quiet = Restarts::default();
+        assert!(!(0..100u64).any(|n| quiet.due(false, start + Duration::from_millis(20 * n))));
+
+        let mut station = Restarts::default();
+        assert!(station.taken(start));
+        assert!(!station.taken(start + RESTART_FLOOR - Duration::from_millis(1)));
+        assert!(station.taken(start + RESTART_FLOOR));
+        assert!(
+            RESTART_EVERY > RESTART_FLOOR,
+            "this computer's pace is under the floor"
         );
     }
 }

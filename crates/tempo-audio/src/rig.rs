@@ -701,7 +701,7 @@ pub struct Rig {
     ptt_mode: PttMode,
     /// Lazily-opened serial port for [`PttMode::Serial`] (feature `serial`).
     #[cfg(feature = "serial")]
-    serial: Option<Box<dyn serialport::SerialPort>>,
+    serial: Option<crate::control_line::SharedControlLines>,
     /// Last PTT state we commanded (also lets callers/tests observe keying).
     pub keyed: bool,
     /// Split Operation (Rig) turned split on through this connection (or sent it and got no answer,
@@ -762,6 +762,10 @@ pub struct Rig {
     /// How many times the connection has been dropped ([`Self::drop_connection`]), so an over can
     /// tell its split writes went out on the connection it took [`Self::split_confirmed`] from.
     connection_drops: u64,
+    /// How many `S` (split) lines this rig has been sent. On an Icom behind Hamlib each one also
+    /// selects VFO A (`icom_set_split_vfo` switches to the receive VFO first, `07 00`), which the
+    /// radio loop has to know to keep its A/B indicator true ([`Self::split_writes`]).
+    split_writes: u64,
     /// The (verb, token) pairs never sent on this link, because the radio's Hamlib driver turns
     /// them into a different command than the radio's own manual defines — see
     /// [`crate::rigmodels::hamlib_never_send`]. Empty by default.
@@ -912,6 +916,83 @@ pub fn deadline_passed(e: &std::io::Error) -> bool {
         .is_some_and(|mark| !mark.hamlib)
 }
 
+/// What a PTT line's error carries when rigctld ANSWERED it with a refusal (`RPRT <code>`, any code
+/// but a link fault): the rig, or Hamlib, said no, in the error's own words. The only failed key a
+/// CAT link can report as one that left the transmitter unkeyed ([`Rig::key_definitely_refused`]):
+/// every other failure (no answer in time, a lost connection, a reply that is no `RPRT` at all)
+/// leaves it unknown whether the radio keyed.
+#[derive(Debug)]
+struct KeyRefused {
+    words: String,
+    code: i32,
+}
+
+impl std::fmt::Display for KeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for KeyRefused {}
+
+/// The `RPRT` code rigctld refused a PTT line with, if `e` is that refusal ([`KeyRefused`]).
+pub fn key_refusal_code(e: &std::io::Error) -> Option<i32> {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<KeyRefused>())
+        .map(|refused| refused.code)
+}
+
+/// Whether a Hamlib refusal code says, by Hamlib's own definition, that the command was rejected
+/// WITHOUT being carried out, so a key answered with it keyed nothing. From Hamlib 4.6.5 `rig.h`
+/// (`enum rig_errcode_e`): Hamlib's own "soft" errors (`RIG_IS_SOFT_ERRCODE`, "caused by invalid
+/// parameters and software/hardware features") except ETRUNC, and the two that say the port or
+/// its configuration could not be used at all:
+///
+/// - -1 EINVAL "invalid parameter", -4 ENIMPL "function not implemented", -9 ERJCTED "Command
+///   rejected by the rig", -11 ENAVAIL "Function not available", -12 ENTARGET "VFO not
+///   targetable", -16 EVFO "Invalid VFO", -17 EDOM "Argument out of domain of func",
+///   -18 EDEPRECATED "Function deprecated", -19 ESECURITY "Security error", -20 EPOWER "Rig not
+///   powered on";
+/// - -2 ECONF "invalid configuration (serial,..)", -22 EACCESS "Access denied -- e.g. port
+///   already in use".
+///
+/// ⛔ Every other code leaves it unknown whether the radio keyed: -3 ENOMEM, -7 EINTERNAL,
+/// -8 EPROTO "Protocol error", -10 ETRUNC "Command performed, but arg truncated", -15 EARG,
+/// -21 ELIMIT, the link faults ([`rprt_is_link_fault`]) and any code Hamlib does not name.
+fn rprt_keyed_nothing(code: i32) -> bool {
+    matches!(code, -1 | -2 | -4 | -9 | -11 | -12 | -20..=-16 | -22)
+}
+
+/// Hamlib's own words for one of its error codes (`rigerror`, Hamlib 4.x `rig.c`), for a refusal
+/// the operator is shown. `None` for a code Hamlib has no words for.
+pub fn hamlib_error_words(code: i32) -> Option<&'static str> {
+    Some(match code {
+        -1 => "Invalid parameter",
+        -2 => "Invalid configuration",
+        -3 => "Memory shortage",
+        -4 => "Feature not implemented",
+        -5 => "Communication timed out",
+        -6 => "IO error",
+        -7 => "Internal Hamlib error",
+        -8 => "Protocol error",
+        -9 => "Command rejected by the rig",
+        -10 => "Command performed, but arg truncated, result not guaranteed",
+        -11 => "Feature not available",
+        -12 => "Target VFO unaccessible",
+        -13 => "Communication bus error",
+        -14 => "Communication bus collision",
+        -15 => "NULL RIG handle or invalid pointer parameter",
+        -16 => "Invalid VFO",
+        -17 => "Argument out of domain of func",
+        -18 => "Function deprecated",
+        -19 => "Security error password not provided or crypto failure",
+        -20 => "Rig is not powered on",
+        -21 => "Limit exceeded",
+        -22 => "Access denied",
+        _ => return None,
+    })
+}
+
 /// What rigctld's answer to a PTT line (`T 1`, `T 3`, `T 0`) says. `RPRT 0`, or an empty reply, is
 /// done. Any other code is the rig, or Hamlib, refusing it, except Hamlib's own "the rig did not
 /// answer" ([`rprt_is_link_fault`]): rigctld sent the line on and heard nothing back, so the radio
@@ -931,7 +1012,9 @@ fn ptt_reply(reply: &str) -> std::io::Result<()> {
                 hamlib: true,
             },
         ),
-        _ => std::io::Error::other(words),
+        Some(code) => std::io::Error::other(KeyRefused { words, code }),
+        // A reply that is no `RPRT` line: not a refusal anyone can be sure of.
+        None => std::io::Error::other(words),
     })
 }
 
@@ -963,6 +1046,7 @@ impl Rig {
             key_watch: false,
             owed_bound: OWED_ANSWER_BOUND,
             connection_drops: 0,
+            split_writes: 0,
             never_send: &[],
             hamlib_model: 0,
             #[cfg(test)]
@@ -1030,12 +1114,31 @@ impl Rig {
     /// Close the serial port this rig opened to key [`PttMode::Serial`], if it holds one. For a
     /// rig the dual-radio handoff demotes to a read-only monitor, once it has been unkeyed: a
     /// monitor never keys, and another radio's keying line can live on the same port (an SO2R
-    /// controller, RTS for one radio and DTR for the other). Keying again reopens it through
-    /// `open_control_line_port`, which idles both lines, exactly as the first open did.
+    /// controller, RTS for one radio and DTR for the other). Letting go lowers this rig's PTT line
+    /// if it was up ([`crate::control_line::SharedControlLines`]); the port itself closes only once
+    /// no other holder (the FSK keyer, #492) has it. Keying again holds it once more: a port nobody
+    /// holds is opened afresh with both lines idled, and one another holder keeps open is joined
+    /// as it is, without touching that holder's line.
     pub fn release_ptt_port(&mut self) {
         #[cfg(feature = "serial")]
         {
             self.serial = None;
+        }
+    }
+    /// Whether `e`, the error of a key-down on this rig, means the transmitter was DEFINITELY not
+    /// keyed: rigctld answered the line with a refusal that keyed nothing ([`key_refusal_code`],
+    /// [`rprt_keyed_nothing`]), or the serial PTT
+    /// port would not open, so no line was raised. Anything else is not known to have left it
+    /// unkeyed (no answer in time, a lost connection, a line write a port that is open refused)
+    /// and answers `false`, so a caller holding receive for a key holds it for those. Reads only.
+    pub fn key_definitely_refused(&self, e: &std::io::Error) -> bool {
+        match &self.ptt_mode {
+            PttMode::Cat | PttMode::CatData => key_refusal_code(e).is_some_and(rprt_keyed_nothing),
+            #[cfg(feature = "serial")]
+            PttMode::Serial { .. } => self.serial.is_none(),
+            #[cfg(not(feature = "serial"))]
+            PttMode::Serial { .. } => false,
+            PttMode::Vox => false,
         }
     }
     /// How this rig is currently keyed (for the handoff to verify an adopted rig can key).
@@ -1247,6 +1350,16 @@ impl Rig {
             end_by_deadline,
             &mut read,
         );
+        // The CAT trace, once the exchange is over: nothing is added before the write or between
+        // the write and its reply.
+        if crate::cat_trace::is_on() {
+            crate::cat_trace::exchange(
+                self.control.as_deref(),
+                line,
+                sent,
+                result.as_deref().map_err(|e| e.kind()),
+            );
+        }
         let owed = read.count;
         self.owed_answers_read(&read.answers);
         if owed > 0 {
@@ -1882,6 +1995,20 @@ impl Rig {
         if !on && result.is_ok() {
             self.keyed = false;
         }
+        // A keying edge with no CAT command for the trace to see, recorded once it is done.
+        if crate::cat_trace::is_on() {
+            match &self.ptt_mode {
+                PttMode::Vox => crate::cat_trace::ptt_event(on, "VOX (nothing sent)"),
+                PttMode::Serial { .. } => crate::cat_trace::ptt_event(on, "serial line"),
+                PttMode::Cat | PttMode::CatData if self.control.is_none() => {
+                    crate::cat_trace::ptt_event(
+                        on,
+                        "VOX (CAT keying with no CAT link; nothing sent)",
+                    )
+                }
+                PttMode::Cat | PttMode::CatData => {}
+            }
+        }
         result
     }
 
@@ -1896,8 +2023,14 @@ impl Rig {
     /// instance of the stuck-PTT defect its own headline names: on a conventional interface
     /// (DTR = key, RTS = PTT) opening the port raised both, and nothing here ever lowered the
     /// one we do not key.
+    ///
+    /// The port is HELD, not owned (#492, [`crate::control_line::SharedControlLines`]): the FSK
+    /// keyer on the other line of the same port keys through the same handle, where a second
+    /// open of the port was refused and the over never keyed. Letting go of it
+    /// ([`Self::release_ptt_port`], or the rig dropping) lowers the PTT line if it was up.
     #[cfg(feature = "serial")]
     fn serial_ptt(&mut self, on: bool) -> std::io::Result<()> {
+        use crate::control_line::ControlLinePins;
         let (port, line) = match &self.ptt_mode {
             PttMode::Serial { port, line } => (port.clone(), *line),
             _ => return Ok(()),
@@ -1906,14 +2039,13 @@ impl Rig {
             // We only toggle control lines, never data, so the rate is meaningless —
             // but some rigs refuse a given rate at open, so let `control_line` find one
             // that works instead of hardcoding a rate the port may reject.
-            self.serial = Some(crate::control_line::open_control_line_port(&port)?);
+            self.serial = Some(crate::control_line::SharedControlLines::open(&port)?);
         }
         let sp = self.serial.as_mut().unwrap();
         match line {
-            SerialLine::Rts => sp.write_request_to_send(on)?,
-            SerialLine::Dtr => sp.write_data_terminal_ready(on)?,
+            SerialLine::Rts => sp.set_rts(on),
+            SerialLine::Dtr => sp.set_dtr(on),
         }
-        Ok(())
     }
 
     /// Serial PTT no-op fallback when built without the `serial` feature.
@@ -2445,7 +2577,17 @@ impl Rig {
 
     /// Set split on/off and which VFO transmits (DX pileups). `tx_vfo` e.g. "VFOB".
     pub fn set_split(&mut self, on: bool, tx_vfo: &str) -> std::io::Result<()> {
+        if self.control.is_some() {
+            self.split_writes += 1;
+        }
         self.cat(&split_line(on, tx_vfo))
+    }
+    /// How many `S` lines have been sent on this rig, answered or not: Hamlib's Icom backend
+    /// selects the receive VFO before it sends the split command, so even a refused `S` may
+    /// have moved the radio to VFO A.
+    #[cfg_attr(not(feature = "device"), allow(dead_code))] // the radio loop (service.rs, device)
+    pub(crate) fn split_writes(&self) -> u64 {
+        self.split_writes
     }
     /// Split on for Split Operation's over, through [`Self::set_split`], noting in
     /// [`Self::tx_split_held`] that the radio has Nexus's split. An answer that is not `RPRT 0` is an
@@ -2460,6 +2602,7 @@ impl Rig {
         }
         let line = split_line(true, tx_vfo);
         self.split_confirmed = None;
+        self.split_writes += 1;
         let (sent, refused) = match self.command(&line) {
             Ok(reply) => (
                 Self::cat_reply(&line, &reply),
@@ -2486,6 +2629,7 @@ impl Rig {
         }
         let line = split_line(on, tx_vfo);
         self.split_confirmed = None;
+        self.split_writes += 1;
         let reply = self.command(&line)?;
         if matches!(rprt_code(&reply), Some(-11 | -4)) {
             return Ok(false);
@@ -3252,6 +3396,130 @@ mod tests {
                 "RPRT 0\n".to_string()
             }
         }
+    }
+
+    /// A rigctld that keeps every byte it was sent, in order, over every connection: `f` answers
+    /// a dial, `t` not keyed, everything else `RPRT 0`.
+    fn mock_rigctld_bytes() -> (String, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let bytes_w = bytes.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 256];
+                let mut line = Vec::new();
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    bytes_w.lock().unwrap().extend_from_slice(&buf[..n]);
+                    for &b in &buf[..n] {
+                        if b != b'\n' {
+                            line.push(b);
+                            continue;
+                        }
+                        let reply = match line.first() {
+                            Some(b'f') => "14074123\n",
+                            Some(b't') => "0\n",
+                            _ => "RPRT 0\n",
+                        };
+                        line.clear();
+                        if stream.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        (addr, bytes)
+    }
+
+    /// The same session of radio control, from a new connection: every command the trace
+    /// records, and the raw CAT and Morse it may name but never quote.
+    fn traced_session(addr: &str) {
+        let mut rig = Rig::rigctld(addr);
+        rig.set_freq(14_074_123).unwrap();
+        rig.set_mode("PKTUSB", 3000).unwrap();
+        rig.set_split(true, "VFOB").unwrap();
+        rig.set_split_freq(14_076_000).unwrap();
+        rig.set_vfo("VFOA").unwrap();
+        rig.ptt(true).unwrap();
+        rig.ptt(false).unwrap();
+        assert_eq!(rig.read_freq().unwrap(), 14_074_123);
+        rig.send_morse("CQ W1AW").unwrap();
+        rig.set_power(0.5).unwrap();
+        rig.set_func("TUNER", true).unwrap();
+        assert!(rig.send_raw_set("KY CQ W1AW;"));
+        assert!(rig.send_raw_set("SS0570000;"));
+    }
+
+    #[test]
+    fn the_cat_trace_sends_the_radio_identical_bytes() {
+        // Diagnostics only: with the trace on, the radio is sent exactly what it is sent with
+        // the trace off, byte for byte, and the trace writes radio control and nothing else.
+        let _one = crate::cat_trace::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // The mock keeps a line's bytes before it answers it, and every command waited for its
+        // answer: all of a session is in hand once it returns.
+        let settled = |bytes: &Arc<Mutex<Vec<u8>>>| bytes.lock().unwrap().clone();
+        crate::cat_trace::stop();
+        let (off_addr, off_bytes) = mock_rigctld_bytes();
+        traced_session(&off_addr);
+        let off = settled(&off_bytes);
+
+        crate::cat_trace::start();
+        let (on_addr, on_bytes) = mock_rigctld_bytes();
+        traced_session(&on_addr);
+        // CAT keying chosen with no CAT link falls back to VOX: nothing is sent, and the trace
+        // says the key happened.
+        let mut no_link = Rig::with_control(None, PttMode::Cat);
+        no_link.ptt(true).unwrap();
+        no_link.ptt(false).unwrap();
+        crate::cat_trace::stop();
+        let on = settled(&on_bytes);
+
+        assert!(!off.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&on),
+            String::from_utf8_lossy(&off),
+            "the trace changed what the radio was sent"
+        );
+        let captured = crate::cat_trace::CAPTURED.lock().unwrap().clone();
+        for sent in [
+            "F 14074123 -> RPRT 0",
+            "M PKTUSB 3000 -> RPRT 0",
+            "S 1 VFOB -> RPRT 0",
+            "I 14076000 -> RPRT 0",
+            "V VFOA -> RPRT 0",
+            "T 1 -> RPRT 0",
+            "T 0 -> RPRT 0",
+            "f -> 14074123",
+            "L RFPOWER 0.500 -> RPRT 0",
+            "U TUNER 1 -> RPRT 0",
+            "raw CAT SS (value not recorded) -> answered",
+            "PTT on via VOX (CAT keying with no CAT link; nothing sent)",
+        ] {
+            assert!(
+                captured.iter().any(|l| l.contains(sent)),
+                "{sent:?} is not in the trace: {captured:#?}"
+            );
+        }
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("other command (not recorded)")),
+            "{captured:#?}"
+        );
+        assert!(
+            !captured
+                .iter()
+                .any(|l| l.contains("W1AW") || l.contains("KY") || l.contains("0570000")),
+            "the trace wrote a callsign, keyer text or a raw value: {captured:#?}"
+        );
     }
 
     /// [`mock_rigctld`], but delivering each reply ONE LINE AT A TIME with `gap_ms` between
@@ -5178,6 +5446,51 @@ mod tests {
         assert!(super::ptt_reply("RPRT 0\n").is_ok(), "RPRT 0 keyed it");
     }
 
+    /// Only an `RPRT` refusal is a key known to have keyed nothing: Hamlib's own "the rig did not
+    /// answer", a reply that is no `RPRT` at all and a rigctld that cannot be reached are not
+    /// known, so a caller holding receive for a key keeps holding it. The words are unchanged.
+    #[test]
+    fn only_a_refusal_answered_is_a_key_known_to_have_keyed_nothing() {
+        let rig = Rig::rigctld("127.0.0.1:1");
+        for code in [-1, -2, -4, -9, -11, -12, -16, -17, -18, -19, -20, -22] {
+            let e = super::ptt_reply(&format!("RPRT {code}\n")).expect_err("premise: not keyed");
+            assert_eq!(super::key_refusal_code(&e), Some(code));
+            assert!(rig.key_definitely_refused(&e), "RPRT {code}");
+            assert_eq!(
+                e.to_string(),
+                format!("rigctld PTT error: \"RPRT {code}\\n\"")
+            );
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::Other,
+                "still a refusal to every caller"
+            );
+        }
+        for code in [-5, -6, -13, -14] {
+            let e = super::ptt_reply(&format!("RPRT {code}\n")).expect_err("premise: not keyed");
+            assert!(!rig.key_definitely_refused(&e), "RPRT {code} is not known");
+        }
+        // ⛔ Refusals that can come after the command reached the radio: their words are kept for
+        // the operator, but the key is not known to have keyed nothing.
+        for code in [-3, -7, -8, -10, -15, -21] {
+            let e = super::ptt_reply(&format!("RPRT {code}\n")).expect_err("premise: not keyed");
+            assert_eq!(super::key_refusal_code(&e), Some(code));
+            assert!(!rig.key_definitely_refused(&e), "RPRT {code} is not known");
+        }
+        let garbled = super::ptt_reply("what\n").expect_err("premise: not keyed");
+        assert!(!rig.key_definitely_refused(&garbled), "{garbled}");
+        let unsent = Rig::rigctld("127.0.0.1:1")
+            .ptt(true)
+            .expect_err("premise: no rigctld");
+        assert!(!rig.key_definitely_refused(&unsent), "{unsent}");
+        assert!(!Rig::vox().key_definitely_refused(&unsent), "VOX");
+        assert_eq!(
+            super::hamlib_error_words(-11),
+            Some("Feature not available")
+        );
+        assert_eq!(super::hamlib_error_words(-99), None);
+    }
+
     #[test]
     fn nexuss_own_deadline_is_told_apart_from_hamlibs_no_answer() {
         // Both are no answer in time to the other modes. A slot over goes out on the first and
@@ -5263,6 +5576,21 @@ mod tests {
         let mut vox = Rig::vox();
         vox.ptt(true).unwrap();
         drop(vox);
+    }
+
+    /// A loopback address where a connect is refused, held for as long as the socket returned with
+    /// it lives: bound and never listened on, so the kernel refuses a connect there and no other
+    /// socket can take the port. A port bound and let go is free for the next `:0` bind on this
+    /// computer, and a mock rigctld given it there answers, or resets, the connect a test expected
+    /// to be refused.
+    fn refused_addr() -> (socket2::Socket, String) {
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let at = socket.local_addr().unwrap().as_socket().unwrap();
+        (socket, at.to_string())
     }
 
     /// A listening port that never completes another connection: its accept queue is shrunk to
@@ -5376,9 +5704,7 @@ mod tests {
         let (addr, _log) = mock_rigctld(|_l| "RPRT -1\n".to_string());
         let e = Rig::rigctld(&addr).set_mode("USB", -1).unwrap_err();
         assert!(!cat_unreachable(&e), "{e:?}");
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        drop(l);
+        let (_held, addr) = refused_addr();
         let e = Rig::rigctld(&addr).read_freq().unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
         assert!(!cat_unreachable(&e), "{e:?}");
@@ -5393,10 +5719,8 @@ mod tests {
 
     #[test]
     fn read_freq_errors_when_rigctld_unreachable() {
-        // Grab then drop a port so nothing is listening → connection refused.
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        drop(l);
+        // A port nothing is listening on → connection refused.
+        let (_held, addr) = refused_addr();
         let mut rig = Rig::rigctld(&addr);
         assert!(rig.read_freq().is_err());
     }

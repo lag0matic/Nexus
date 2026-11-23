@@ -14,11 +14,13 @@
 //! Every decode, whatever its mode or source, is normalized to one [`Decode`].
 
 pub mod decode;
+pub mod jtdx;
 pub mod mode;
 pub mod source;
 pub mod wsjt77;
 
 pub use decode::Decode;
+pub use jtdx::{JtdxKnobs, JtdxRequest};
 pub use mode::{
     make_mode, slot_over_samples_12k, tx_mode, Capabilities, Ft1Mode, Ft4Mode, Ft8Mode, Js8Mode,
     Js8Speed, Mode, ModeKind, PassCarry,
@@ -29,6 +31,7 @@ pub use source::{DecodeRequest, DecodeSink, NativeSource, SignalSource, WsjtxUdp
 /// calls this on band QSY / tier switch — analogous to `tempo_fast::harq_reset` — so a
 /// new band's audio is not probed with stale prior-cycle AP hypotheses.
 pub use ft8::a7_reset as reset_ft8_a7;
+pub use ft8::openmp_selfcheck as ft8_openmp_selfcheck;
 pub use ft8::A7ResetGuard as Ft8A7ResetGuard;
 
 /// FT2's tone count and tone spacing (Hz), from its modulator, so the engine can size the band an
@@ -690,6 +693,9 @@ mod tests {
         };
         let mut src = WsjtxUdpSource::new();
         assert!(!src.ingest_datagram(&encode_decode(tempo_net::APP_ID, &d)));
+        // Another Nexus window's sink, heard back: a radio window's id carries its profile.
+        let other_window = tempo_net::sender_id(Some("r1"));
+        assert!(!src.ingest_datagram(&encode_decode(&other_window, &d)));
         assert!(src.ingest_datagram(&encode_decode("WSJT-X", &d)));
         assert!(src.ingest_datagram(&encode_decode("JTDX", &d)));
         let local: std::net::SocketAddr = "127.0.0.1:50123".parse().unwrap();
@@ -701,8 +707,8 @@ mod tests {
 
     /// The contact the upstream app logs (Logged ADIF, type 12) is kept for the log's import —
     /// from this computer, and under an id that is not Nexus's own — and never becomes a decode.
-    /// Its QsoLogged (type 5) twin, a sender off this computer, Nexus's own sink heard back and a
-    /// datagram whose sender is not known are all left out.
+    /// Its QsoLogged (type 5) twin, a sender off this computer, Nexus's own sink heard back (this
+    /// window's or another's) and a datagram whose sender is not known are all left out.
     #[test]
     fn wsjtx_udp_source_keeps_a_logged_contact_from_this_computer_only() {
         use tempo_net::wsjtx::{encode_logged_adif, encode_qso_logged, QsoLogged};
@@ -731,6 +737,8 @@ mod tests {
         src.ingest_datagram_from(&qso, local);
         src.ingest_datagram_from(&logged, lan);
         src.ingest_datagram_from(&encode_logged_adif(tempo_net::APP_ID, RECORD), local);
+        let other_window = tempo_net::sender_id(Some("r1"));
+        src.ingest_datagram_from(&encode_logged_adif(&other_window, RECORD), local);
         src.ingest_datagram(&logged);
         assert!(src.take_logged_adif().is_empty());
     }

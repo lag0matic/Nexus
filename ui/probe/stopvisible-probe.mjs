@@ -20,6 +20,8 @@
 //   keyed (on the air: the strip lit, an FT contact in progress, SSTV sending with its progress bar) ·
 //   keyedAlarm (keyed under the alarms: SSTV's own Stop live while the shell is at its shortest) ·
 //   worst (CAT lost + the alarms + an FT contact + SSTV's dropped-picture sentence + JTTY's longest refusal).
+//   firstRun (no callsign yet, so the first-run nudge to set one is up, keyed under the alarms: what a new operator
+//   meets; the probe's own station has a callsign, so no other state ever showed the nudge).
 //
 // HOW "ON SCREEN AND TOPMOST" IS READ: the button's whole box is inside the window, and at each point of a 5 × 3
 // grid across its face (inset past its round corners) the topmost element is the button. While it reads, every
@@ -27,9 +29,17 @@
 //
 // AND THE TAB WALK (FT, plain, 150/175 % up to 1366×768): real Tab through the shell; no focused control may have its
 // centre behind the QSO strip's parked line (it covered 36 Tab stops at 900×600 / 175 % before the shell's scroll
-// padding read the parked line's height).
+// padding read the parked line's height), and on the supported screens (probe/sizes.mjs, not the off-matrix windows)
+// none may have it outside the window: a control Tab focuses is one the operator cannot see.
+// AND THE ONE-JUMP REVEAL (FT, plain, the scaled rows on the supported screens, where the shell scrolls): from the top of
+// the shell, each control of the QSO strip, focused (`focus()`) and revealed the layout contract's way (`focus({
+// preventScroll })` + `scrollIntoView({ block: 'nearest' })`), must end on screen and topmost, and already so in the
+// first frame drawn after it, so the reveal never shows a frame of the wrong place. Parked, the strip is held up at the
+// scrollport's foot and the browser's reveal measured its lower lines where they were held, so it stopped short: the
+// larger-meters button at y 454–478 of 438 at the floor (1366×768 at 175 %, pinned 100 %). THE CONTROL: a box planted
+// as the strip is parked, a button on its lower edge, must come out not revealed.
 //
-// AND THE HEADER-CHANGE GUARD (FT at 100 % and fit, 1024×768 and 1366×768, en/ru, CAT lost and the alarms): Stop TX stands
+// AND THE HEADER-CHANGE GUARD (FT at 100 % and fit, the floor (1366×768 at 175 %) and 1366×768, en/ru, CAT lost and the alarms): Stop TX stands
 // where a fresh layout (the window resized away and back) puts it, so the waterfall's divider re-fit to the header.
 //
 // AND THE STOP LAYER (a modal open): one real click at Stop TX on FT's parked line, and at Stop TX and SSTV's own Stop in its
@@ -49,6 +59,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chrome } from '../../remote/test/browser-runtime.mjs'
+import { FLOOR, FLOOR_150, LAPTOP, MATRIX, UHD, UHD_200 } from './sizes.mjs'
 
 const UI = join(dirname(fileURLToPath(import.meta.url)), '..')
 const REAL_API = join(UI, 'src', 'api.ts')
@@ -59,19 +70,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 /** [label, route]. Tempo is the `chat` view. */
 const VIEWS = [['FT', 'operate'], ['Tempo', 'chat'], ['Phone', 'phone'], ['CW', 'cw'], ['RTTY', 'rtty'], ['PSK', 'psk'],
   ['JTTY', 'jtty'], ['SSTV', 'sstv'], ['APRS', 'aprs'], ['JS8', 'js8']]
-const ALL_LOCS = ['en', 'de', 'es', 'fr', 'ja', 'ru', 'zh', 'zh-hant']
-const SMALL = [[700, 800], [900, 600], [1024, 768], [1280, 720], [1366, 768]]
-const LARGE = [[1600, 900], [1920, 1080], [2560, 1440], [3440, 1440]]
-/** [scale ('auto' = the app's own fit), sizes, languages]: one page per view × scale × language, resized through its sizes. */
+const ALL_LOCS = ['en', 'de', 'es', 'fr', 'it', 'ja', 'ru', 'zh', 'zh-hant']
+/** A window as [CSS width, CSS height, the OS's scaling as a device pixel ratio] — a screen of probe/sizes.mjs, or a
+ *  bare [w, h] window off the matrix (dragged below any supported screen: 700×800, 900×600, 1200×750 hold xs). */
+const px = (s) => [s.w, s.h, s.scale]
+const lab = ([W, H, D = 1]) => `${W}×${H}${D === 1 ? '' : ` (OS ${Math.round(D * 100)} %)`}`
+const OFF = [[700, 800], [900, 600], [1200, 750]]
+/** [scale ('auto' = the app's own fit), sizes, languages]: one page per view × scale × language, resized through its sizes.
+ *  The scale is the app's own; the floor's row is 1366×768 at the OS's 175 % (a 780×438 window at ratio 1.75), the same
+ *  effective window as 1366×768 at the app's 175 %, and 4K is there at 100 % (the widest) and at the OS's 200 %. */
 const CI = [
-  ['175', [[700, 800], [900, 600], [1024, 768], [1366, 768]], ['en', 'ru']],
-  ['150', [[900, 600], [1366, 768]], ['en']],
-  ['100', [[1024, 768], [3440, 1440]], ['en']],
-  ['auto', [[1200, 750]], ['en']],
+  ['175', [[700, 800], [900, 600], px(LAPTOP)], ['en', 'ru']],
+  ['150', [[900, 600], px(LAPTOP)], ['en']],
+  ['100', [px(FLOOR), px(UHD), px(UHD_200)], ['en']],
+  ['auto', [[1200, 750], px(FLOOR)], ['en']],
 ]
+const FULL_SIZES = [...OFF, ...MATRIX.map(px)]
 const FULL = [
-  ['175', [...SMALL, ...LARGE], ALL_LOCS], ['150', [...SMALL, ...LARGE], ALL_LOCS], ['125', [...SMALL, ...LARGE], ALL_LOCS],
-  ['100', [...SMALL, ...LARGE], ALL_LOCS], ['auto', [...SMALL, ...LARGE], ALL_LOCS],
+  ['175', FULL_SIZES, ALL_LOCS], ['150', FULL_SIZES, ALL_LOCS], ['125', FULL_SIZES, ALL_LOCS],
+  ['100', FULL_SIZES, ALL_LOCS], ['auto', FULL_SIZES, ALL_LOCS],
 ]
 const pick = (env, all) => (process.env[env] ? process.env[env].split(',').map((s) => s.trim()) : all)
 const wantViews = pick('STOPVIS_VIEWS', VIEWS.map((v) => v[0]))
@@ -129,7 +146,7 @@ const QSO = { state: 'AwaitRr73', dxcall: 'VP2V/W1AW', rxReport: -12, running: f
 const DROPPED = 'Picture dropped: transmit went off while it waited for the transmitter, so nothing was sent. Turn TX on and send it again.'
 const REFUSAL = "JTTY keyer: the rig didn't accept PTT, so nothing was sent and what was queued was dropped. Check your PTT method + that Nexus's audio output is routed to the rig (like FT8)."
 const CAT_LOST = { catOk: false, catDetail: '14.0740 MHz CAT link unreachable (1/3)' }
-const PLAIN = { radio: { catOk: true, catDetail: '14.0740 MHz', transmitting: false, txEnabled: false, txWatchdog: false }, top: { txAlarms: [], qso: null }, lane: null, mode: null }
+const PLAIN = { radio: { catOk: true, catDetail: '14.0740 MHz', transmitting: false, txEnabled: false, txWatchdog: false }, top: { txAlarms: [], qso: null, mycall: 'KD9TAW' }, lane: null, mode: null }
 const STATES = {
   plain: PLAIN,
   catDown: { ...PLAIN, radio: { ...PLAIN.radio, ...CAT_LOST } },
@@ -141,6 +158,10 @@ const STATES = {
     mode: { sstv: { sending: true, txMode: 'Martin M1', txProgress: 0.4, txElapsedSecs: 46, txTotalSecs: 114 } } },
   worst: { radio: { ...PLAIN.radio, ...CAT_LOST, txWatchdog: true }, top: { txAlarms: ALARMS, qso: QSO }, lane: LANE,
     mode: { sstv: { txNotice: DROPPED }, jtty: { tx: { refusal: REFUSAL, txHz: 1500, serial: 1, sending: false, live: false, left: 0, pending: '', notice: null } } } },
+  // A fresh install: no callsign yet, so the first-run nudge to set one (OnboardingBanner) is up, as a new operator
+  // meets it, and on the air under the alarms besides. Every other state puts the callsign back.
+  firstRun: { radio: { ...PLAIN.radio, transmitting: true, txEnabled: true, txWatchdog: true }, top: { txAlarms: ALARMS, qso: { ...QSO, running: true }, mycall: '' }, lane: LANE,
+    mode: { sstv: { sending: true, txMode: 'Martin M1', txProgress: 0.4, txElapsedSecs: 46, txTotalSecs: 114 } } },
 }
 
 /** What lifts every element into hit-testing while the probe reads (a notice that lets clicks through still hides what
@@ -191,7 +212,8 @@ const MEASURE = `(() => {
     const overStrip = !!st && box.top < st.getBoundingClientRect().bottom - 0.5
     return { cap, ctlWhole, overStrip, stop: { seen: t != null && (t === own || own.contains(t)), live: !own.disabled, h: Math.round(q.height) } } })()
   const span = (sel) => { const e = [...document.querySelectorAll(sel)].find((x) => x.closest('[hidden]') == null && x.getBoundingClientRect().height > 0); if (!e) return null; const q = e.getBoundingClientRect(); return Math.round(q.top) + '–' + Math.round(q.bottom) }
-  return { vp: document.documentElement.getAttribute('data-viewport'), stops: rows, headBottom: head ? Math.round(head.getBoundingClientRect().bottom) : null,
+  const nudge = [...document.querySelectorAll('.onboarding-banner')].some((x) => x.getBoundingClientRect().height > 0)
+  return { vp: document.documentElement.getAttribute('data-viewport'), stops: rows, nudge, headBottom: head ? Math.round(head.getBoundingClientRect().bottom) : null,
     alarmSeen, squeezed, boxes: { shell: span('main'), strip: span('.cockpit-txstrip, .cockpit-qso'), dock: span('.cockpit-txdock, .cockpit-txdock-keep[data-fold], .sstv-tx-bar') },
     scrolled: shells.map((m) => Math.round(m.scrollTop)).concat(Math.round(document.scrollingElement.scrollTop)).some((v) => v > 0),
     key: rows.map((r) => r.box.join(',') + r.covered).join('|') + '|' + document.body.scrollHeight }
@@ -204,7 +226,7 @@ await server.listen()
 const origin = `http://127.0.0.1:${server.httpServer.address().port}`
 const browser = await chrome()
 
-async function openPage(route, [W, H], scale, loc) {
+async function openPage(route, [W, H, D = 1], scale, loc) {
   const { targetId } = await browser.call('Target.createTarget', { url: 'about:blank' })
   const { sessionId } = await browser.call('Target.attachToTarget', { targetId, flatten: true })
   const call = (m, p) => browser.call(m, p, sessionId)
@@ -213,8 +235,8 @@ async function openPage(route, [W, H], scale, loc) {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
     return r.result.value
   }
-  const size = (w, h) => call('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false })
-  await size(W, H)
+  const size = (w, h, d = 1) => call('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: d, mobile: false })
+  await size(W, H, D)
   // What broke, if a screen stops drawing: the page's own errors, kept for the report.
   await call('Page.addScriptToEvaluateOnNewDocument', { source: "window.__errs = []; addEventListener('error', (e) => __errs.push(String(e.message))); addEventListener('unhandledrejection', (e) => __errs.push(String(e.reason))); { const ce = console.error; console.error = (...a) => { __errs.push(a.map(String).join(' ').slice(0, 300)); ce(...a) } }" })
   await call('Page.navigate', { url: `${origin}/probe-blank` })
@@ -249,11 +271,13 @@ async function apply(p, st, route) {
 }
 
 /** THE TAB WALK (FT, plain state, sizes where its strip parks): real Tab from the start of the shell, and every control it
- *  focuses in the shell must not have its centre behind the parked QSO-strip line. Parked at the foot, the line covered
- *  36 Tab stops at 900×600 / 175 % (measured) until the shell's scroll padding read its height. Returns the names hidden. */
+ *  focuses in the shell must not have its centre behind the parked QSO-strip line, nor outside the window. Parked at the
+ *  foot, the line covered 36 Tab stops at 900×600 / 175 % (measured) until the shell's scroll padding read its height.
+ *  Returns the names hidden behind the line and the names focused outside the window. */
 async function tabWalk(p) {
   await p.evaluate(`(() => { document.activeElement?.blur?.(); const m = document.querySelector('main.operate-cockpit'); m.scrollTop = 0; m.querySelector('button, input, select')?.focus({ preventScroll: true }); m.scrollTop = 0; return 1 })()`)
   const hidden = []
+  const off = []
   let first = null
   for (let i = 0; i < 160; i++) {
     await p.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 })
@@ -262,7 +286,8 @@ async function tabWalk(p) {
     const f = await p.evaluate(`(() => { const e = document.activeElement; if (!e || !e.closest('main.operate-cockpit')) return { out: true }
       const r = e.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2
       const name = ((e.getAttribute('aria-label') || e.textContent || e.tagName) + '').replace(/\\s+/g, ' ').trim().slice(0, 20) + '@' + Math.round(y)
-      if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { name }
+      if (!r.width || !r.height) return { name }
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return { name, off: true }
       const lift = document.createElement('style'); lift.textContent = ${JSON.stringify(LIFT_CSS)}; document.head.appendChild(lift)
       const t = document.elementFromPoint(x, y); lift.remove()
       return { name, behind: !(t === e || e.contains(t)) && !!t?.closest('.cockpit-ftstrip') && !e.closest('.cockpit-ftstrip') } })()`).catch(() => null)
@@ -271,15 +296,53 @@ async function tabWalk(p) {
     if (f.name === first) break
     first ??= f.name
     if (f.behind) hidden.push(f.name)
+    if (f.off) off.push(f.name)
   }
   await p.evaluate(`(() => { document.activeElement?.blur?.(); document.querySelector('main.operate-cockpit').scrollTop = 0; return 1 })()`)
-  return hidden
+  return { hidden, off }
 }
 const TAB_SIZES = (W, H) => W <= 1366 && H <= 800
+
+/** THE ONE-JUMP REVEAL (see the header): every control under `sel` in FT's shell, from scrollTop 0, focused and revealed
+ *  both ways; returns the ones not on screen and topmost after it, and the ones on screen only from a later frame. */
+async function revealCheck(p, sel = '.cockpit-ftstrip') {
+  return p.evaluate(`(async () => {
+    const shell = document.querySelector('main.operate-cockpit'), strip = shell?.querySelector(${JSON.stringify(sel)})
+    if (!strip || shell.scrollHeight <= shell.clientHeight + 1) return { scrolls: false, n: 0, bad: [], late: [] }
+    const frame = () => new Promise((r) => requestAnimationFrame(() => r(1)))
+    const name = (e) => ((e.getAttribute('aria-label') || e.textContent || e.tagName) + '').replace(/\\s+/g, ' ').trim().slice(0, 24)
+    const seen = (e) => {
+      const q = e.getBoundingClientRect()
+      if (!q.width || !q.height || q.top < 0 || q.left < 0 || q.bottom > innerHeight || q.right > innerWidth) return false
+      const lift = document.createElement('style'); lift.textContent = ${JSON.stringify(LIFT_CSS)}; document.head.appendChild(lift)
+      const t = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2); lift.remove()
+      return t === e || e.contains(t)
+    }
+    const ctl = [...strip.querySelectorAll('button, input, select')].filter((e) => e.getBoundingClientRect().width > 0 && !e.disabled)
+    const bad = [], late = []
+    let n = 0
+    for (const e of ctl) for (const how of ['focus()', 'scrollIntoView']) {
+      document.activeElement?.blur?.(); shell.scrollTop = 0; await frame(); await frame()
+      if (how === 'focus()') e.focus()
+      else { e.focus({ preventScroll: true }); e.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }
+      if (document.activeElement !== e) continue
+      n++
+      // Registered after anything the focus itself scheduled, so it reads the first frame that will be drawn.
+      let first = null
+      requestAnimationFrame(() => { first = seen(e) })
+      await frame(); await frame(); await frame()
+      if (!seen(e)) bad.push(how + ' ' + name(e))
+      else if (!first) late.push(how + ' ' + name(e))
+    }
+    document.activeElement?.blur?.(); shell.scrollTop = 0
+    return { scrolls: true, n, bad, late }
+  })()`)
+}
 
 const POLLED = new Set(['sstv', 'jtty'])
 const rows = []
 const reds = []
+const nudgeRows = []
 let errors = 0
 const t0 = Date.now()
 for (const [label, route] of VIEWS.filter(([l]) => wantViews.includes(l))) {
@@ -295,26 +358,44 @@ for (const [label, route] of VIEWS.filter(([l]) => wantViews.includes(l))) {
           continue
         }
         let mode = false
-        for (const [W, H] of sizes) {
-          await p.size(W, H)
+        for (const [W, H, D = 1] of sizes) {
+          await p.size(W, H, D)
+          const sz = lab([W, H, D])
           for (const [state, st] of Object.entries(STATES)) {
             const wait = await apply(p, st, route)
             const m = await settle(p, wait || (mode ? 1300 : 0))
             mode = !!wait
-            const row = { view: label, scale, loc, W, H, state, vp: m?.vp, stops: m?.stops ?? [], scrolled: m?.scrolled, alarmSeen: m?.alarmSeen ?? null, squeezed: m?.squeezed ?? null }
+            const row = { view: label, scale, loc, W, H, D, state, vp: m?.vp, stops: m?.stops ?? [], scrolled: m?.scrolled, alarmSeen: m?.alarmSeen ?? null, squeezed: m?.squeezed ?? null }
             rows.push(row)
             const ok = row.stops.some((s) => s.ok)
+            // The first-run state is only a test while the nudge is drawn: printed per row, so a nudge that moved off a
+            // screen reads as such, and a page that never drew it anywhere is a red below.
+            if (state === 'firstRun') { row.nudge = !!m?.nudge; nudgeRows.push(row) }
             if (route === 'operate' && state === 'plain' && scale !== 'auto' && Number(scale) >= 150 && TAB_SIZES(W, H)) {
-              const hidden = await tabWalk(p)
+              const { hidden, off } = await tabWalk(p)
               if (hidden.length) {
-                reds.push(`${label} ${W}×${H} ${scale} ${loc} plain: Tab focuses ${hidden.length} controls behind the parked QSO-strip line (${hidden.slice(0, 8).join(', ')})`)
+                reds.push(`${label} ${sz} ${scale} ${loc} plain: Tab focuses ${hidden.length} controls behind the parked QSO-strip line (${hidden.slice(0, 8).join(', ')})`)
+                console.log('RED ' + reds[reds.length - 1])
+              }
+              // Off the window only on the supported screens: the off-matrix windows (dragged below any of them) hold
+              // the xs layout's stops, and a control that runs past the side there is a matter for those layouts.
+              if (off.length && !OFF.some(([w, h]) => w === W && h === H)) {
+                reds.push(`${label} ${sz} ${scale} ${loc} plain: Tab focuses ${off.length} controls outside the window (${off.slice(0, 8).join(', ')})`)
+                console.log('RED ' + reds[reds.length - 1])
+              } else if (off.length) console.log(`note (off the matrix, not a red): ${label} ${sz} ${scale} ${loc} plain: Tab focuses ${off.length} controls outside the window (${off.slice(0, 8).join(', ')})`)
+            }
+            if (route === 'operate' && state === 'plain' && scale !== 'auto' && !OFF.some(([w, h]) => w === W && h === H)) {
+              const r = await revealCheck(p)
+              if (r.scrolls) console.log(`${label} ${sz} ${scale} ${loc} one-jump reveal: ${r.n} reveals of the QSO strip's controls, ${r.bad.length} not on screen, ${r.late.length} on screen only a frame late`)
+              if (r.bad.length || r.late.length) {
+                reds.push(`${label} ${sz} ${scale} ${loc} plain: a one-jump reveal leaves ${r.bad.length} QSO-strip controls off screen or covered (${r.bad.slice(0, 6).join(', ')}) and ${r.late.length} a frame late (${r.late.slice(0, 6).join(', ')})`)
                 console.log('RED ' + reds[reds.length - 1])
               }
             }
-            if (!row.stops.length && !p.told) { p.told = true; console.log(`${label} ${W}×${H} ${scale} ${loc} ${state}: NO STOP TX — page errors: ${JSON.stringify(await p.evaluate('(window.__errs || []).slice(-4)').catch((e) => String(e)))}; page: ${await p.evaluate(`JSON.stringify({ hash: location.hash, mains: [...document.querySelectorAll('main')].map((m) => m.className.slice(0, 40) + (m.closest('[hidden]') ? ' [hidden]' : '') + ' ' + Math.round(m.getBoundingClientRect().height)), stops: [...document.querySelectorAll('.op-btn.stop')].map((b) => Math.round(b.getBoundingClientRect().width) + (b.closest('[hidden]') ? 'H' : '')), text: document.body.innerText.slice(-500) })`).catch((e) => String(e))}`) }
+            if (!row.stops.length && !p.told) { p.told = true; console.log(`${label} ${sz} ${scale} ${loc} ${state}: NO STOP TX — page errors: ${JSON.stringify(await p.evaluate('(window.__errs || []).slice(-4)').catch((e) => String(e)))}; page: ${await p.evaluate(`JSON.stringify({ hash: location.hash, mains: [...document.querySelectorAll('main')].map((m) => m.className.slice(0, 40) + (m.closest('[hidden]') ? ' [hidden]' : '') + ' ' + Math.round(m.getBoundingClientRect().height)), stops: [...document.querySelectorAll('.op-btn.stop')].map((b) => Math.round(b.getBoundingClientRect().width) + (b.closest('[hidden]') ? 'H' : '')), text: document.body.innerText.slice(-500) })`).catch((e) => String(e))}`) }
             if (!ok) {
               const why = row.stops.map((s) => `${s.where} Stop TX at y ${s.box[1]}–${s.box[1] + s.box[3]} of ${H}${s.inside ? '' : ' (not inside the window)'}${s.covered ? `, covered at ${s.covered}/15 by ${s.by}` : ''}`).join('; ') || 'no Stop TX drawn'
-              reds.push(`${label} ${W}×${H} ${scale} ${loc} [${row.vp}] ${state}: no Stop TX fully on screen and topmost — ${why}; header ends at y ${m?.headBottom}; shell ${m?.boxes?.shell}, strip ${m?.boxes?.strip}, dock ${m?.boxes?.dock}${row.scrolled ? ' (a scroller moved)' : ''}`)
+              reds.push(`${label} ${sz} ${scale} ${loc} [${row.vp}] ${state}: no Stop TX fully on screen and topmost — ${why}; header ends at y ${m?.headBottom}; shell ${m?.boxes?.shell}, strip ${m?.boxes?.strip}, dock ${m?.boxes?.dock}${row.scrolled ? ' (a scroller moved)' : ''}`)
               // As it is found: a part of the full sweep cut short by its timeout keeps what it saw.
               console.log('RED ' + reds[reds.length - 1])
             }
@@ -328,19 +409,19 @@ for (const [label, route] of VIEWS.filter(([l]) => wantViews.includes(l))) {
   }
 }
 
-// THE HEADER-CHANGE GUARD (FT, 100 % and the app's fit, 1024×768 and 1366×768, en and ru): CAT lost, and the alarms (a
+// THE HEADER-CHANGE GUARD (FT, 100 % and the app's fit, the floor and 1366×768, en and ru): CAT lost, and the alarms (a
 // transmitter alarm, the watchdog and a critical status message), change the cockpit header's height or the window's. The
 // waterfall's divider must re-fit to that, as a fresh layout would: Stop TX is measured as the state leaves it, the window
 // is then resized away and back (every divider re-fits on that), and Stop TX must stand where it stood. A divider that
 // re-fit only on the shell's own resize left the waterfall at its old height and Stop TX 28 px off on CAT lost.
-const FRESH = [['100', [1024, 768]], ['100', [1366, 768]], ['auto', [1024, 768]], ['auto', [1366, 768]]]
+const FRESH = [['100', px(FLOOR)], ['100', px(LAPTOP)], ['auto', px(FLOOR)], ['auto', px(LAPTOP)]]
 const stopY = `(() => { const b = document.querySelector('main.operate-cockpit .cockpit-qso .op-btn.stop'); return b ? Math.round(b.getBoundingClientRect().top * 10) / 10 : null })()`
-async function freshCheck(p, [W, H], plant = null) {
+async function freshCheck(p, [W, H, D = 1], plant = null) {
   await settle(p)
   const before = plant ? await p.evaluate(plant) : await p.evaluate(stopY)
-  await p.size(W + 40, H + 40)
+  await p.size(W + 40, H + 40, D)
   await settle(p)
-  await p.size(W, H)
+  await p.size(W, H, D)
   await settle(p)
   const after = await p.evaluate(stopY)
   return before == null || after == null ? null : Math.round((after - before) * 10) / 10
@@ -358,7 +439,7 @@ if (wantViews.includes('FT') && process.env.STOPVIS_FRESH !== '0') {
         await apply(p, STATES[state], 'operate')
         const dy = await freshCheck(p, size)
         if (dy == null || Math.abs(dy) > 1) {
-          freshReds.push(`FT ${size.join('×')} ${scale} ${loc} ${state}: Stop TX stood ${dy} px from where a fresh layout puts it (the waterfall's divider did not re-fit)`)
+          freshReds.push(`FT ${lab(size)} ${scale} ${loc} ${state}: Stop TX stood ${dy} px from where a fresh layout puts it (the waterfall's divider did not re-fit)`)
           console.log('RED ' + freshReds[freshReds.length - 1])
         }
       }
@@ -369,17 +450,18 @@ if (wantViews.includes('FT') && process.env.STOPVIS_FRESH !== '0') {
   console.log(`fresh-layout guard: ${FRESH.length * 2 * 2} rows, ${freshReds.length} red`)
 }
 // ITS CONTROL: a divider value left stale (written and read in one task, before any observer can re-fit it) must be caught.
+// On 1366×768 at 100 %: at the floor the waterfall already stands on its own floor, so half the value lays out the same.
 let freshControl = null
 if (wantViews.includes('FT') && process.env.STOPVIS_FRESH !== '0') {
-  const p = await openPage('operate', [1024, 768], '100', 'en')
+  const p = await openPage('operate', px(LAPTOP), '100', 'en')
   try {
     let m = null
     for (let i = 0; i < 160 && !m?.stops.length; i++) { await sleep(250); m = await p.evaluate(MEASURE).catch(() => null) }
     await apply(p, PLAIN, 'operate')
-    const dy = await freshCheck(p, [1024, 768], `(() => { const body = document.querySelector('main.operate-cockpit .cockpit-body'); const v = parseFloat(body.style.getPropertyValue('--cockpit-wf-h')) || 25
+    const dy = await freshCheck(p, px(LAPTOP), `(() => { const body = document.querySelector('main.operate-cockpit .cockpit-body'); const v = parseFloat(body.style.getPropertyValue('--cockpit-wf-h')) || 25
       body.style.setProperty('--cockpit-wf-h', (v / 2) + '%'); return ${stopY} })()`)
     freshControl = dy != null && Math.abs(dy) > 1
-    console.log(`CONTROL — FT 1024×768 100 % with the divider's value left stale: Stop TX ${dy} px from a fresh layout${freshControl ? ' (caught)' : ''}`)
+    console.log(`CONTROL — FT ${lab(px(LAPTOP))} 100 % with the divider's value left stale: Stop TX ${dy} px from a fresh layout${freshControl ? ' (caught)' : ''}`)
   } finally {
     await p.close()
   }
@@ -403,8 +485,11 @@ let control = null
   }
 }
 
-// THE TAB CONTROL: the shell's scroll padding taken away must leave a Tab stop behind FT's parked line.
+// THE TAB CONTROLS: the shell's scroll padding taken away must leave a Tab stop behind FT's parked line, and a control
+// planted in the shell below the window must be read as focused outside it.
 let tabControl = null
+let offControl = null
+let revealControl = null
 {
   const p = await openPage('operate', [900, 600], '175', 'en')
   try {
@@ -412,10 +497,21 @@ let tabControl = null
     for (let i = 0; i < 160 && !m?.stops.length; i++) { await sleep(250); m = await p.evaluate(MEASURE).catch(() => null) }
     await apply(p, PLAIN, 'operate')
     await settle(p)
-    await p.evaluate(`(() => { const s = document.createElement('style'); s.textContent = '.layout.single { scroll-padding-bottom: 0 !important }'; document.head.appendChild(s); return 1 })()`)
-    const hidden = await tabWalk(p)
+    await p.evaluate(`(() => { const s = document.createElement('style'); s.textContent = '.layout.single { scroll-padding-bottom: 0 !important }'; document.head.appendChild(s)
+      const b = document.createElement('button'); b.setAttribute('aria-label', 'off-window plant'); b.style.cssText = 'position: fixed; left: 10px; top: calc(100vh + 200px)'
+      document.querySelector('main.operate-cockpit').appendChild(b); return 1 })()`)
+    const { hidden, off } = await tabWalk(p)
     tabControl = hidden.length > 0
+    offControl = off.some((n) => n.startsWith('off-window plant'))
     console.log(`CONTROL — FT 900×600 175 % with the shell's scroll padding taken away: ${hidden.length} Tab stops behind the parked line${hidden.length ? ' (caught)' : ''}`)
+    console.log(`CONTROL — FT 900×600 175 % with a control planted below the window: ${offControl ? 'focused outside the window (caught)' : 'not read as outside the window'}`)
+    // A box parked as the strip is (sticky, held up at the foot with its lower edge past it), a button on that edge.
+    await p.evaluate(`(() => { const m = document.querySelector('main.operate-cockpit'); const box = document.createElement('div'); box.className = 'reveal-plant'
+      box.style.cssText = 'position: sticky; bottom: -140px; z-index: 6; height: 180px; background: #333; display: flex; align-items: flex-end; flex: 0 0 auto'
+      const b = document.createElement('button'); b.textContent = 'reveal plant'; box.appendChild(b); const st = m.querySelector('.cockpit-ftstrip'); st.parentNode.insertBefore(box, st); return 1 })()`)
+    const r = await revealCheck(p, '.reveal-plant')
+    revealControl = r.scrolls && r.bad.length > 0
+    console.log(`CONTROL — FT 900×600 175 % with a box parked as the strip is: ${r.bad.length} of ${r.n} reveals not on screen${revealControl ? ' (caught)' : ''}`)
   } finally {
     await p.close()
   }
@@ -493,10 +589,143 @@ if (process.env.STOPVIS_MIRROR !== '0' && wantViews.includes('FT')) {
   for (const r of mirrorReds) console.log('RED ' + r)
 }
 
+// THE PROMPT TO LOG BESIDE THE STOPS (2026-11-13). The prompt to log (LogConfirm) is a card over the whole window, capped
+// to the window's height. At 1366×768 at 175 % (the floor, a 780×438 window) that card stood over every cockpit's stop
+// controls, so their stop-layer mirrors were drawn over the card's own boxes: a click meant for the Comment box was a Stop TX.
+// On every cockpit, at the floor (the app's fit and 100 %) and 1366×768 at the app's 175 %, with a contact waiting to be
+// logged: no stop control (`[data-stop-control]`, other than the card's own) may meet the card, the card is wholly inside the
+// window, and Stop TX must be on screen and reachable — the topmost thing at its centre is Stop TX or its mirror. Whether Log
+// shows without a scroll is printed. THE CONTROL: the card centred over the whole window again must meet one.
+const PENDING = { call: 'IA5X', grid: 'JN52', band: '20m', mode: 'FT8', rstSent: '-12', rstRcvd: '-09', comment: null, qsoDate: '2026-11-13', timeOn: '14:22:33' }
+const LOGCARD = `(() => {
+  const card = document.querySelector('.logconfirm'); if (!card) return null
+  const c = card.getBoundingClientRect()
+  const stops = [...document.querySelectorAll('[data-stop-control]:not([data-stop-mirror])')].filter((b) => !card.contains(b) && b.closest('[hidden]') == null && b.getBoundingClientRect().width > 0)
+  const rows = stops.map((b) => { const q = b.getBoundingClientRect(); const x = q.left + q.width / 2, y = q.top + q.height / 2
+    const meets = q.left < c.right - 0.5 && q.right > c.left + 0.5 && q.top < c.bottom - 0.5 && q.bottom > c.top + 0.5
+    const inside = q.left >= -0.5 && q.top >= -0.5 && q.right <= innerWidth + 0.5 && q.bottom <= innerHeight + 0.5
+    const t = inside ? document.elementFromPoint(x, y) : null
+    const m = t?.closest?.('[data-stop-mirror]')
+    const reach = !!t && (t === b || b.contains(t) || (!!m && Math.abs(m.getBoundingClientRect().left - q.left) < 1 && Math.abs(m.getBoundingClientRect().top - q.top) < 1))
+    return { kind: b.getAttribute('data-stop-control'), box: [q.left, q.top, q.width, q.height].map(Math.round), meets, inside, reach } })
+  const lb = card.querySelector('.logconfirm-log'), log = lb?.getBoundingClientRect()
+  // Log as the prompt opens, before any scroll: inside the card's visible box and the window, and topmost at its centre.
+  const logSeen = !!log && log.top >= c.top - 0.5 && log.bottom <= c.bottom + 0.5 && log.bottom <= innerHeight + 0.5 && (() => {
+    const t = document.elementFromPoint(log.left + log.width / 2, log.top + log.height / 2); return !!t && (t === lb || lb.contains(t)) })()
+  const inWindow = c.left >= -0.5 && c.top >= -0.5 && c.right <= innerWidth + 0.5 && c.bottom <= innerHeight + 0.5
+  return { card: [c.left, c.top, c.width, c.height].map(Math.round), rows, log: log ? [Math.round(log.top), Math.round(log.bottom)] : null, logSeen, inWindow }
+})()`
+async function logCard(route, size, scale, css = null) {
+  const p = await openPage(route, size, scale, 'en')
+  try {
+    let m = null
+    for (let i = 0; i < 160 && !m?.stops.length; i++) { await sleep(250); m = await p.evaluate(MEASURE).catch(() => null) }
+    await settle(p, await apply(p, PLAIN, route))
+    if (css) await p.evaluate(`(() => { const s = document.createElement('style'); s.textContent = ${JSON.stringify(css)}; document.head.appendChild(s); return 1 })()`)
+    await p.evaluate(`globalThis.__push(null, { pendingLog: ${JSON.stringify(PENDING)} })`)
+    let r = null
+    for (let i = 0; i < 40 && !r; i++) { await frames(p); r = await p.evaluate(LOGCARD).catch(() => null) }
+    await settle(p)
+    return r ? await p.evaluate(LOGCARD) : null
+  } finally {
+    await p.close()
+  }
+}
+const logReds = []
+let logControl = null
+if (process.env.STOPVIS_LOG !== '0') {
+  const LOG_AT = [['auto', px(FLOOR)], ['100', px(FLOOR)], ['175', px(LAPTOP)]]
+  for (const [label, route] of VIEWS.filter(([l]) => wantViews.includes(l))) for (const [scale, size] of LOG_AT) {
+    const r = await logCard(route, size, scale)
+    const at = `${label} ${lab(size)} ${scale}`
+    if (!r) { logReds.push(`prompt to log — ${at}: the prompt never drew`); console.log('RED ' + logReds.at(-1)); continue }
+    const meets = r.rows.filter((x) => x.meets), tx = r.rows.filter((x) => x.kind === 'stop-tx')
+    console.log(`prompt to log — ${at}: card ${r.card.join(',')}${r.inWindow ? '' : ' (NOT inside the window)'}, Log ${r.log?.join('–')}${r.logSeen ? ' seen' : ' NOT seen without a scroll'}; stops ${r.rows.map((x) => `${x.kind}@${x.box.join(',')}${x.meets ? ' MEETS' : ''}${x.reach ? '' : ' unreachable'}`).join(' ')}`)
+    if (meets.length) logReds.push(`prompt to log — ${at}: the card ${r.card.join(',')} meets ${meets.map((x) => `${x.kind} at ${x.box.join(',')}`).join(', ')}`)
+    if (!tx.some((x) => x.inside && x.reach)) logReds.push(`prompt to log — ${at}: no Stop TX on screen and reachable with the prompt open`)
+    if (!r.inWindow) logReds.push(`prompt to log — ${at}: the card ${r.card.join(',')} is not wholly inside the window`)
+    if (meets.length || !tx.some((x) => x.inside && x.reach) || !r.inWindow) console.log('RED ' + logReds.at(-1))
+  }
+  // The control: the card's placement taken away, so it is centred over the whole window as before (base's layout).
+  // The room is the backdrop's padding and the card's own width and height (LogConfirm), so all three are put back.
+  const c = await logCard('operate', px(FLOOR), '100', '.logconfirm-backdrop { padding: 0 !important } .logconfirm { width: min(420px, calc(0.92 * var(--vw-eff))) !important; max-height: calc(0.9 * var(--vh-eff)) !important }')
+  logControl = !!c && c.rows.some((x) => x.meets)
+  console.log(`CONTROL — FT at the floor (100 %), the prompt centred over the whole window: ${c ? (logControl ? 'it meets a stop (caught)' : 'it meets none') : 'never drew'}`)
+}
+
+// THE PROMPT TO LOG WHEN A STOP MOVES WHILE IT IS OPEN (2026-11-13). The prompt measured its room only as it opened, so a
+// cockpit that went on the air or under an alarm with the prompt open moved its stops and the card stayed where it was.
+// Each case: the prompt opened with the cockpit plain, the Comment box focused and the card scrolled; then the cockpit
+// is put in the state. Asserted: the card meets no stop control, it is inside the window, the Comment box still has the
+// focus, and the card's scroll is where it was (or at its end, if the card got shorter). THE CONTROL, on the first
+// case: the card held where it opened (its room pinned) must meet a stop after the same change.
+const LOG_MOVES = [
+  // [view, route, scale, size, state] — where that change moved a stop into the room the card opened in (measured on
+  // the tree before the fix: Stop TX on the strip, and SSTV's own Stop as it starts to send).
+  ['Phone', 'phone', '175', [900, 600], 'keyed'],
+  ['CW', 'cw', '175', [900, 600], 'keyedAlarm'],
+  ['JS8', 'js8', '175', [900, 600], 'keyed'],
+  ['SSTV', 'sstv', '100', px(FLOOR_150), 'keyed'],
+  ['SSTV', 'sstv', '175', [700, 800], 'worst'],
+]
+async function logMove(route, scale, size, state, pin) {
+  const p = await openPage(route, size, scale, 'en')
+  try {
+    let m = null
+    for (let i = 0; i < 160 && !m?.stops.length; i++) { await sleep(250); m = await p.evaluate(MEASURE).catch(() => null) }
+    await settle(p, await apply(p, PLAIN, route))
+    await p.evaluate(`globalThis.__push(null, { pendingLog: ${JSON.stringify(PENDING)} })`)
+    let r = null
+    for (let i = 0; i < 40 && !r; i++) { await frames(p); r = await p.evaluate(LOGCARD).catch(() => null) }
+    await settle(p)
+    const before = await p.evaluate(`(() => {
+      const b = document.querySelector('.logconfirm-backdrop'), card = b.querySelector('.logconfirm')
+      const box = [...card.querySelectorAll('.logconfirm-comment input')][0]
+      box.focus({ preventScroll: true })
+      card.scrollTop = Math.min(40, card.scrollHeight - card.clientHeight)
+      if (${pin}) { const s = document.createElement('style'); s.textContent = '.logconfirm-backdrop { padding: ' + getComputedStyle(b).padding + ' !important } .logconfirm { width: ' + getComputedStyle(card).width + ' !important; max-height: ' + getComputedStyle(card).maxHeight + ' !important }'; document.head.appendChild(s) }
+      return { scroll: card.scrollTop }
+    })()`)
+    const meetsAtOpen = (await p.evaluate(LOGCARD)).rows.filter((x) => x.meets).length
+    await settle(p, await apply(p, STATES[state], route))
+    await settle(p, 300)
+    const after = await p.evaluate(LOGCARD)
+    const kept = await p.evaluate(`(() => {
+      const card = document.querySelector('.logconfirm'), e = document.activeElement
+      return { focus: !!e && e.matches('.logconfirm-comment input'), scroll: card.scrollTop, end: card.scrollHeight - card.clientHeight }
+    })()`)
+    return { meetsAtOpen, after, before, kept }
+  } finally {
+    await p.close()
+  }
+}
+const moveReds = []
+let moveControl = null
+if (process.env.STOPVIS_LOG !== '0') {
+  for (const [label, route, scale, size, state] of LOG_MOVES.filter(([l]) => wantViews.includes(l))) {
+    const at = `${label} ${lab(size)} ${scale} plain→${state}`
+    const r = await logMove(route, scale, size, state, false)
+    const meets = r.after?.rows.filter((x) => x.meets) ?? []
+    const scrollOk = Math.abs(r.kept.scroll - Math.min(r.before.scroll, r.kept.end)) <= 1
+    console.log(`prompt to log, a stop moves — ${at}: met ${r.meetsAtOpen} at open; card ${r.after?.card.join(',')} meets ${meets.map((x) => `${x.kind}@${x.box.join(',')}`).join(' ') || 'none'}; focus ${r.kept.focus ? 'kept' : 'LOST'}; scroll ${r.before.scroll}→${r.kept.scroll}`)
+    const why = [r.meetsAtOpen ? `the card met a stop already at open` : null,
+      meets.length ? `the card ${r.after.card.join(',')} meets ${meets.map((x) => `${x.kind} at ${x.box.join(',')}`).join(', ')}` : null,
+      r.after?.inWindow ? null : 'the card is not wholly inside the window', r.kept.focus ? null : 'the Comment box lost the focus',
+      scrollOk ? null : `the card's scroll went ${r.before.scroll}→${r.kept.scroll}`].filter(Boolean)
+    if (why.length) { moveReds.push(`prompt to log, a stop moves — ${at}: ${why.join('; ')}`); console.log('RED ' + moveReds.at(-1)) }
+  }
+  const [label, route, scale, size, state] = LOG_MOVES[0]
+  const c = await logMove(route, scale, size, state, true)
+  moveControl = !!c.after?.rows.some((x) => x.meets)
+  console.log(`CONTROL — ${label} ${lab(size)} ${scale} plain→${state}, the card held where it opened: ${moveControl ? 'it meets a stop (caught)' : 'it meets none'}`)
+}
+
 await browser.stop?.()
 await server.close()
 await rm(cacheDir, { recursive: true, force: true })
 
+if (nudgeRows.length) console.log(`note: the first-run nudge is drawn in ${nudgeRows.filter((r) => r.nudge).length} of ${nudgeRows.length} first-run rows` +
+  ` (drawn on: ${[...new Set(nudgeRows.filter((r) => r.nudge).map((r) => r.view))].join(', ') || 'none'})`)
 console.log(`\n${rows.length} rows (${VIEWS.filter(([l]) => wantViews.includes(l)).length} screens × ${Object.keys(STATES).length} states), ${Math.round((Date.now() - t0) / 1000)} s`)
 {
   const withCell = rows.filter((r) => r.alarmSeen !== null)
@@ -528,9 +757,15 @@ if (errors) { console.log(`stopvisible: ${errors} screens never drew`); process.
   }
 }
 if (tabControl !== true) console.log('CONTROL FAILED: with the scroll padding taken away, no Tab stop landed behind FT’s parked line: the Tab check cannot fail')
+if (offControl !== true) console.log('CONTROL FAILED: a control planted below the window was not read as focused outside it: the off-window Tab check cannot fail')
+if (revealControl !== true) console.log('CONTROL FAILED: a button on a box parked as the strip is came out revealed: the one-jump reveal check cannot fail')
 if (mirrorControl === false) console.log('CONTROL FAILED: with the stop layer taken away the click still stopped: the stop layer check cannot fail')
 if (freshControl === false) console.log('CONTROL FAILED: a stale divider value was not caught: the fresh-layout guard cannot fail')
 if (freshReds.length) console.log(`stopvisible: RED — ${freshReds.length} rows where Stop TX stood off a fresh layout`)
-if (reds.length || freshReds.length || mirrorReds.length || mirrorControl === false || freshControl === false || control !== true || tabControl !== true) { console.log(`stopvisible: RED — ${reds.length} rows with no Stop TX on screen and topmost`); process.exit(1) }
-console.log('stopvisible: PASS — a Stop TX fully on screen and topmost in every row, no Tab stop behind FT’s parked line, FT’s Stop TX where a fresh layout puts it after a header change, one click through the stop layer stops once over a parked strip and a squeezed bar; every control was caught')
+if (logControl === false) console.log('CONTROL FAILED: the prompt to log over the whole window met no stop: the prompt check cannot fail')
+if (moveControl === false) console.log('CONTROL FAILED: the prompt to log held where it opened met no stop after the change: the moving-stop check cannot fail')
+if (moveReds.length) console.log(`stopvisible: RED — ${moveReds.length} rows where the prompt to log met a stop that moved while it was open:\n  ${moveReds.join('\n  ')}`)
+if (logReds.length) console.log(`stopvisible: RED — ${logReds.length} rows where the prompt to log met a stop control or hid Stop TX:\n  ${logReds.join('\n  ')}`)
+if (reds.length || freshReds.length || mirrorReds.length || logReds.length || moveReds.length || logControl === false || moveControl === false || mirrorControl === false || freshControl === false || control !== true || tabControl !== true || offControl !== true || revealControl !== true) { console.log(`stopvisible: RED — ${reds.length} rows with no Stop TX on screen and topmost`); process.exit(1) }
+console.log('stopvisible: PASS — a Stop TX fully on screen and topmost in every row, no Tab stop behind FT’s parked line, FT’s Stop TX where a fresh layout puts it after a header change, one click through the stop layer stops once over a parked strip and a squeezed bar, the prompt to log meets no stop control and leaves Stop TX reachable, also after a stop moves while it is open; every control was caught')
 process.exit(0)

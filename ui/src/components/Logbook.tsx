@@ -18,7 +18,7 @@ import { useCallMenu } from './useCallMenu'
 import { openBestTimesCard } from './BestTimesCard'
 import { RecentlyDeleted } from './RecentlyDeleted'
 import { LogTools, type LogTool } from './LogTools'
-import { useCallbookUpdateEnd } from './LogCallbookUpdate'
+import { updateOneFromCallbook, useCallbookUpdateEnd } from './LogCallbookUpdate'
 import { sayUndone } from './QsoHistory'
 import { gpuCapableForGlobe } from '../gpu'
 import { GlobeGuard } from './GlobeGuard'
@@ -126,8 +126,8 @@ import { failureText, pushToast, withErrorToast } from '../toast'
 import { qrzPushQso, clublogPushQso, hrdlogPushQso, wrlPushQso, syncQrz, downloadLotwReport, importPotaLog } from '../api'
 import { qrzCorrectPreview, qrzCorrectApply, qrzCorrectUndoMiss } from '../api'
 import { callCardTrigger, qrzPageOf } from './CallCard'
-import { IotaCell, IotaPrefillSource, IotaReferenceNote, useIotaPrefill } from './Iota'
-import { normalizeIota } from '../features/iotaGroups'
+import { IotaCell, IotaIslandPick, IotaPrefillSource, IotaReferenceNote, useIotaIslandPick, useIotaPrefill } from './Iota'
+import { IOTA_ISLAND_TAG, normalizeIota, withIotaIsland } from '../features/iotaGroups'
 import type { FieldEdit, QrzCorrectResult, QsoEdit, RowAnswer, RowRef } from '../api'
 
 interface Props {
@@ -597,6 +597,9 @@ export function Logbook({
     lookupTick,
     !showForm || editing != null,
   )
+  // The island within that group, for a contact being added: only the operator's pick from the
+  // group's list, never filled. (A contact's island is changed on its contact card.)
+  const [formIsland, setFormIsland] = useIotaIslandPick(draft.iota)
 
   // QRZ lookup for the QSO being logged: fills grid (subscriber-only) + shows the
   // operator name. On-demand (QRZ free tier is ~100/day), one lookup per click.
@@ -2016,6 +2019,8 @@ export function Logbook({
       // what the record had (Logbook::update_record), as it does for the park refs.
       myGrid: draft.myGrid.trim().toUpperCase() || null,
       myRig: draft.myRig.trim() || null,
+      // The island picked for a contact being added (IOTA_ISLAND_ID); none picked, none logged.
+      ...(!existing && iota && formIsland !== null ? { extra: withIotaIsland(undefined, formIsland) } : {}),
     }
     if (existing) {
       // The contact the form opened, by its id and the edit key of that version (never a new
@@ -2056,7 +2061,14 @@ export function Logbook({
         qslSentVia: (draft.qslSentVia || null) as QsoEdit['qslSentVia'],
         qslCard: draft.qslCard === '1',
       }
-      const answer = await saveEdit(ref, edit, [], existing.call)
+      // An island is one group's: a new group, or a box cleared, takes off the island the contact
+      // had. (A cleared box leaves the stored group itself, as blank does on this form; the island
+      // goes so the operator is never left with one they meant to remove.)
+      const storedIsland = existing.extra?.find(([k]) => k === IOTA_ISLAND_TAG)?.[1] ?? null
+      const storedGroup = (existing.ota?.iota ?? '').trim().toUpperCase() || null
+      const groupChanged = iota !== storedGroup
+      const fields: FieldEdit[] = groupChanged && storedIsland !== null ? [{ tag: IOTA_ISLAND_TAG, old: storedIsland, new: null }] : []
+      const answer = await saveEdit(ref, edit, fields, existing.call)
       if (!answer || answer.kind === 'busy') return
       if (answer.kind === 'changed') {
         // The form now shows the contact as it is, and a save from it goes against that version.
@@ -2269,6 +2281,17 @@ export function Logbook({
           q.call,
           document.querySelector<HTMLElement>('.log-rowmore[data-state="open"], .log-rowmore[aria-expanded="true"]') ?? document.body,
         ),
+    },
+    {
+      // Beside Best times, with the other item that asks about the call: it brings the callbook's
+      // answer IN to this contact, where everything below the separator sends the contact OUT. It
+      // is the Logbook tab's update on this one contact (same lookup, fill, cap and Undo), so a
+      // call the bulk run could not reach can be filled on its own.
+      label: t('logbook.row.menu.callbook'),
+      title: t('logbook.row.callbook.title', { call: q.call }),
+      onSelect: () => {
+        if (ref) void updateOneFromCallbook(ref.id, q.call, followCallbookUpdate)
+      },
     },
     {
       label: t('logbook.row.menu.spot'),
@@ -3052,6 +3075,7 @@ export function Logbook({
               <IotaReferenceNote reference={draft.iota} />
               <IotaPrefillSource state={iotaPrefill} />
             </label>
+            {editing == null && <IotaIslandPick reference={draft.iota} value={formIsland} onChange={setFormIsland} className="logbook-field" />}
             <label className="logbook-field">
               <span>{t('logbook.field.name.label')}</span>
               <input className="settings-input" value={draft.name} onChange={(e) => setField('name', e.target.value)} autoComplete="off" />

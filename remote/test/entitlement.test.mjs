@@ -1,6 +1,7 @@
 import { before, after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { runtime } from './runtime.mjs'
 import { ulsRows, ulsSql } from '../scripts/uls-import.mjs'
 
@@ -352,12 +353,141 @@ test('the new identity is required once switched on, and refuses rather than che
   try {
     assert.equal((await approve(strict, await person(strict), {}, 403)).value.error, 'updateRequired')
     assert.equal((await approve(strict, await person(strict), { callsign: 'F4AAA' }, 403)).value.error, 'updateRequired')
-    await approve(strict, await person(strict), { callsign: 'F4AAA', pc: pc(null, 's1') })
+    // Required, a trial is a US licence's: any other call is refused as not licensed.
+    await licences(strict, [{ call: 'W4AAA', active: true, email: null }])
+    assert.equal((await approve(strict, await person(strict), { callsign: 'F4AAA', pc: pc(null, 's1') }, 403)).value.error, 'callsignNotLicensed')
+    await approve(strict, await person(strict), { callsign: 'W4AAA', pc: pc(null, 's1') })
     assert.equal((await approve(unkeyed, await person(unkeyed), { callsign: 'F4BBB', pc: pc(null, 's2') }, 503)).value.error, 'serviceNotConfigured')
     // Positive control: an account that already holds a trial pairs another station with no identity.
     const pair = await strict.paired()
     assert.ok(pair.stationId)
   } finally { await Promise.all([strict.mf.dispose(), unkeyed.mf.dispose()]) }
+})
+
+// THE PAID LAUNCH'S TRIAL IDENTITY. With the identity required, a trial
+// is a verified US callsign's: active in the FCC licence copy, which must be fresh. And a mail domain
+// starts three trials in thirty days at most, so a catch-all domain cannot farm them; the big public
+// mailbox providers, whose every address is its own account, are not counted that way.
+test('required identity: a trial needs an active US licence, and a stale licence copy refuses every trial', async () => {
+  const strict = await runtime({ bindings: { TRIAL_KEY, TRIAL_IDENTITY_REQUIRED: '1' } })
+  try {
+    await licences(strict, [{ call: 'W5ONE', active: true, email: null }, { call: 'K5GONE', active: false, email: null }])
+    for (const [call, code] of [['VE3ABC', 'callsignNotLicensed'], ['DL1ABC/P', 'callsignNotLicensed'], ['K5GONE', 'callsignNotLicensed'], ['N5NONE', 'callsignNotLicensed']]) {
+      const someone = await person(strict)
+      assert.equal((await approve(strict, someone, { callsign: call, pc: pc(null, call) }, 403)).value.error, code, call)
+      assert.equal(await trialRow(strict, someone.accountId), null, `${call}: no trial`)
+    }
+    const licensed = await person(strict)
+    await approve(strict, licensed, { callsign: 'w5one/m', pc: pc(null, 'w5') })
+    assert.equal((await session(licensed)).state, 'active')
+    // The copy four days old: no US call can be checked, and only US calls start a trial, so none starts.
+    await licences(strict, [], Date.now() - 4 * DAY)
+    assert.equal((await approve(strict, await person(strict), { callsign: 'W5TWO', pc: pc(null, 'w6') }, 503)).value.error, 'serviceUnavailable')
+  } finally { await strict.mf.dispose() }
+})
+
+test('required identity: three trials a mail domain in thirty days, public mailbox providers not counted', async () => {
+  const strict = await runtime({ bindings: { TRIAL_KEY, TRIAL_IDENTITY_REQUIRED: '1' } })
+  try {
+    const calls = Array.from({ length: 16 }, (_, i) => `W${i % 10}D${String.fromCharCode(65 + i)}${String.fromCharCode(66 + i)}`)
+    await licences(strict, calls.map(call => ({ call, active: true, email: null })))
+    let next = 0
+    const start = (owner, expected) => approve(strict, owner, { callsign: calls[next], pc: pc(null, calls[next++]) }, expected)
+    const farm = []
+    for (let i = 0; i < 3; i++) { const someone = await person(strict, `farm${i}@Catch-All.example`); farm.push(someone); await start(someone) }
+    // The fourth address at that domain, whatever its spelling, is refused by name and starts nothing.
+    const fourth = await person(strict, 'farm3+x@catch-all.EXAMPLE')
+    assert.equal((await start(fourth, 403)).value.error, 'trialDomainLimit')
+    assert.equal(await trialRow(strict, fourth.accountId), null)
+    // Another domain is its own; a public provider's addresses are each a person, and not counted.
+    await start(await person(strict, 'op@other-club.example'))
+    for (let i = 0; i < 4; i++) await start(await person(strict, `ham${i}@gmail.com`))
+    // AMPRNet's ampr.org hands each amateur an address of their own: a public provider for hams.
+    for (let i = 0; i < 4; i++) await start(await person(strict, i % 2 ? `op@w${i}amp.ampr.org` : `w${i}amp@ampr.org`))
+    // A trial started more than thirty days ago no longer counts against its domain.
+    await strict.db.prepare('UPDATE trials SET started_at=? WHERE account_id=?').bind(Date.now() - 31 * DAY, farm[0].accountId).run()
+    await start(fourth)
+    assert.equal((await session(fourth)).state, 'active')
+  } finally { await strict.mf.dispose() }
+})
+
+// The cap counts the domain a person registers, not the host name: a wildcard mail exchanger hands out
+// any number of subdomains for free, and each is the same registrant's. Under a country's own second
+// level (co.uk, com.au, ...) the registrable domain is one label deeper, so two such domains stay apart.
+test('required identity: the domain cap counts the registrable domain, so subdomains share one count', async () => {
+  const strict = await runtime({ bindings: { TRIAL_KEY, TRIAL_IDENTITY_REQUIRED: '1' } })
+  try {
+    const calls = Array.from({ length: 12 }, (_, i) => `K${i % 10}S${String.fromCharCode(65 + i)}${String.fromCharCode(70 + i)}`)
+    await licences(strict, calls.map(call => ({ call, active: true, email: null })))
+    let next = 0
+    const start = (owner, expected) => approve(strict, owner, { callsign: calls[next], pc: pc(null, calls[next++]) }, expected)
+    for (const host of ['x1.club.example', 'X2.Club.example', 'deep.x3.club.example']) await start(await person(strict, `op@${host}`))
+    assert.equal((await start(await person(strict, 'op@club.example'), 403)).value.error, 'trialDomainLimit', 'the domain itself')
+    assert.equal((await start(await person(strict, 'op@x4.club.example'), 403)).value.error, 'trialDomainLimit', 'a fourth subdomain')
+    // Two registrants under one country's second level are two domains.
+    await start(await person(strict, 'op@shack.co.uk'))
+    await start(await person(strict, 'op@other.co.uk'))
+    await start(await person(strict, 'op@mail.third.co.uk'))
+    // A second level that is not a registry's own (co.de is a name somebody registered under .de, not a
+    // place .de sells names) is one domain, however many hosts it hands out.
+    for (const host of ['x1.co.de', 'x2.co.de', 'x3.co.de']) await start(await person(strict, `op@${host}`))
+    assert.equal((await start(await person(strict, 'op@x4.co.de'), 403)).value.error, 'trialDomainLimit', 'co.de is one registration')
+  } finally { await strict.mf.dispose() }
+})
+
+// The mail domain an account is counted under is kept as an HMAC under the trial key, never a bare hash:
+// domains are few and public (a ham's vanity domain is often the callsign), so a bare hash would give the
+// domain back to anyone holding a copy of the database. Without the key nothing is kept: the count is read
+// only while the identity is required, which needs the key. One kept as a bare hash before this is
+// cleared by its migration and learnt again, keyed, at that account's next sign-in.
+test('the mail domain is kept as an HMAC under the trial key, nothing without one, and a bare hash is relearnt keyed', async () => {
+  const domainOf = async (app, accountId) => (await app.db.prepare('SELECT domain_hash FROM accounts WHERE id=?').bind(accountId).first()).domain_hash
+  const unkeyed = await person(plain, 'op@club-plain.example')
+  assert.equal(await domainOf(plain, unkeyed.accountId), null, 'no key, nothing kept')
+  const subject = `auth0|${crypto.randomUUID()}`, claims = { email: 'op@x.club-keyed.example', email_verified: true }
+  const signIn = async () => (await keyed.client(await keyed.token(subject, claims)).post('session')).value.accountId
+  const accountId = await signIn()
+  assert.equal(await domainOf(keyed, accountId), hmac('domain:club-keyed.example'))
+  assert.notEqual(await domainOf(keyed, accountId), sha('domain:club-keyed.example'))
+  // A bare hash from before: the migration clears it, and the next sign-in writes the keyed one.
+  await keyed.db.prepare('UPDATE accounts SET domain_hash=? WHERE id=?').bind(sha('domain:club-keyed.example'), accountId).run()
+  const migration = (await readFile(new URL('../migrations/0018_domain_hmac.sql', import.meta.url), 'utf8'))
+    .split('\n').filter(line => !line.trimStart().startsWith('--')).join('\n')
+  for (const statement of migration.split(';').map(s => s.trim()).filter(Boolean)) await keyed.db.prepare(statement).run()
+  assert.equal(await domainOf(keyed, accountId), null)
+  await signIn()
+  assert.equal(await domainOf(keyed, accountId), hmac('domain:club-keyed.example'))
+})
+
+test('required identity holds where the trial starts at first internet use too: no claim, a foreign call, a spent domain', async () => {
+  const strict = await runtime({ bindings: { TRIAL_KEY, TRIAL_IDENTITY_REQUIRED: '1' } })
+  try {
+    await licences(strict, [{ call: 'W7USE', active: true, email: null }, { call: 'W7FARM', active: true, email: null },
+      { call: 'W7ONE', active: true, email: null }, { call: 'W7TWO', active: true, email: null }, { call: 'W7FOUR', active: true, email: null }])
+    // A station already paired, its account with no trial yet: its first ticket starts one (index.ts firstUse),
+    // from the claim the shack's sign-in kept (stations.trial_claim), checked then.
+    const fresh = async claim => {
+      const pair = await strict.paired()
+      await strict.approved(pair)
+      await strict.db.prepare('DELETE FROM trials WHERE account_id=?').bind(pair.browser.accountId).run()
+      await strict.db.prepare('UPDATE stations SET trial_claim=? WHERE id=?').bind(claim && JSON.stringify(claim), pair.stationId).run()
+      return pair
+    }
+    const claimOf = (call, us = true) => ({ call: hmac(`call:${call}`), us, pcHw: null, pcOs: hmac(`pc:os:${sha(call)}`) })
+    const ticket = (pair, expected) => pair.browser.post(`stations/${pair.stationId}/ticket`, {}, expected)
+    assert.equal((await ticket(await fresh(null), 403)).value.error, 'updateRequired', 'a station that kept no claim')
+    assert.equal((await ticket(await fresh(claimOf('VE7ABC', false)), 403)).value.error, 'callsignNotLicensed')
+    const licensed = await fresh(claimOf('W7USE'))
+    await ticket(licensed)
+    assert.equal((await session(licensed.browser)).state, 'active')
+    // Its account's mail domain has had three trials this month: refused by name there as well.
+    for (const [i, call] of ['W7ONE', 'W7TWO', 'W7FARM'].entries()) {
+      await approve(strict, await person(strict, `n${i}@farm-domain.example`), { callsign: call, pc: pc(null, call) })
+    }
+    const farmed = await fresh(claimOf('W7FOUR'))
+    await strict.db.prepare('UPDATE accounts SET domain_hash=? WHERE id=?').bind(hmac('domain:farm-domain.example'), farmed.browser.accountId).run()
+    assert.equal((await ticket(farmed, 403)).value.error, 'trialDomainLimit')
+  } finally { await strict.mf.dispose() }
 })
 
 test('markers are spent only by an approval that started the trial', async () => {
@@ -482,10 +612,10 @@ test('with no billing Worker bound, Subscribe and Manage are not available yet, 
   const config = async app => (await app.mf.dispatchFetch(`${app.origin}/api/remote/config`)).json()
   assert.equal((await config(plain)).billing, false)
   const owner = await person(plain)
-  assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly' }, 503)).value, { error: 'billingNotAvailable' })
+  assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly', country: 'US' }, 503)).value, { error: 'billingNotAvailable' })
   assert.deepEqual((await owner.post('billing/portal', {}, 503)).value, { error: 'billingNotAvailable' })
   // Still behind the sign-in: a request with no account gets nothing about billing at all.
-  assert.deepEqual((await plain.client().post('billing/checkout', { plan: 'monthly' }, 403)).value, { error: 'originDenied' })
+  assert.deepEqual((await plain.client().post('billing/checkout', { plan: 'monthly', country: 'US' }, 403)).value, { error: 'originDenied' })
   // Positive control: the same config route says true where the billing Worker is bound.
   const bound = await runtime({ billing: () => ({ error: 'serviceUnavailable', status: 503 }) })
   try { assert.equal((await config(bound)).billing, true) } finally { await bound.mf.dispose() }
@@ -501,47 +631,69 @@ test('with the billing Worker bound, checkout and the portal pass only the signe
   } })
   try {
     const owner = await person(app)
-    assert.deepEqual((await owner.post('billing/checkout', { plan: 'annual' })).value, { url: 'https://checkout.stripe.com/c/pay/cs_test_fixture' })
+    assert.deepEqual((await owner.post('billing/checkout', { plan: 'annual', country: 'CA' })).value, { url: 'https://checkout.stripe.com/c/pay/cs_test_fixture' })
     assert.deepEqual((await owner.post('billing/portal', {})).value, { url: 'https://billing.stripe.com/p/session/fixture' })
-    assert.deepEqual(calls, [{ method: 'checkout', args: [owner.accountId, 'annual'] }, { method: 'portal', args: [owner.accountId] }])
+    assert.deepEqual(calls, [{ method: 'checkout', args: [owner.accountId, 'annual', 'CA'] }, { method: 'portal', args: [owner.accountId] }])
     // Opening a checkout buys nothing: only the webhook's write, read by the one entitlement read, does.
     assert.equal((await session(owner)).state, 'none')
 
     // The page cannot name another account, or a plan that is not ours; nothing reaches the billing Worker.
     calls.length = 0
-    assert.deepEqual((await owner.post('billing/checkout', { plan: 'weekly' }, 400)).value, { error: 'invalidRequest' })
-    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly', accountId: crypto.randomUUID() }, 400)).value, { error: 'invalidRequest' })
+    assert.deepEqual((await owner.post('billing/checkout', { plan: 'weekly', country: 'US' }, 400)).value, { error: 'invalidRequest' })
+    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly', country: 'US', accountId: crypto.randomUUID() }, 400)).value, { error: 'invalidRequest' })
     assert.deepEqual((await owner.post('billing/portal', { accountId: crypto.randomUUID() }, 400)).value, { error: 'invalidRequest' })
     assert.deepEqual((await app.client().post('billing/portal', {}, 403)).value, { error: 'originDenied' })
     assert.deepEqual(calls, [])
+
+    // The billing country is required, and only as an assigned ISO 3166-1 alpha-2 code: no
+    // checkout opens without one, and nothing that is not one reaches the billing Worker.
+    for (const country of [undefined, '', 'us', 'USA', 'U', 'ZZ', 'XK', 'EU', 'UK', ' US', 'US ', 840, null, ['US']]) {
+      const value = country === undefined ? { plan: 'monthly' } : { plan: 'monthly', country }
+      assert.deepEqual((await owner.post('billing/checkout', value, 400)).value, { error: 'invalidRequest' }, JSON.stringify(country))
+    }
+    assert.deepEqual(calls, [])
+    // A refused country is the billing Worker's call, not the relay's: GB is a real code and goes over.
+    for (const country of ['GB', 'DE', 'JP', 'AQ']) await owner.post('billing/checkout', { plan: 'monthly', country })
+    assert.deepEqual(calls.map(call => call.args[2]), ['GB', 'DE', 'JP', 'AQ'])
+    calls.length = 0
 
     // Its refusals are passed on by name; anything else it says, or a page anywhere else, is not.
     const cases = [
       [{ error: 'alreadySubscribed', status: 409 }, 409, 'alreadySubscribed'],
       [{ error: 'noSubscription', status: 404 }, 404, 'noSubscription'],
+      // A billing country Remote is not sold to yet (the EU and the UK), refused before Checkout opens.
+      [{ error: 'countryNotServed', status: 403 }, 403, 'countryNotServed'],
       [{ error: 'secret detail rk_test_fixture', status: 400 }, 503, 'serviceUnavailable'],
       [{ error: 'alreadySubscribed', status: 200 }, 503, 'serviceUnavailable'],
       [{ url: 'https://example.invalid/pay' }, 503, 'serviceUnavailable'],
     ]
     for (const [given, status, error] of cases) {
       answer = () => given
-      for (const [path, value] of [['billing/checkout', { plan: 'monthly' }], ['billing/portal', {}]]) {
+      for (const [path, value] of [['billing/checkout', { plan: 'monthly', country: 'US' }], ['billing/portal', {}]]) {
         assert.deepEqual((await (await person(app)).post(path, value, status)).value, { error }, `${path} ${JSON.stringify(given)}`)
       }
     }
     // Each route takes only its own provider page: a portal answering with a checkout page is refused, and the reverse.
     answer = method => ({ url: method === 'checkout' ? 'https://billing.stripe.com/p/session/fixture' : 'https://checkout.stripe.com/c/pay/cs_test_fixture' })
-    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly' }, 503)).value, { error: 'serviceUnavailable' })
+    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly', country: 'US' }, 503)).value, { error: 'serviceUnavailable' })
     assert.deepEqual((await owner.post('billing/portal', {}, 503)).value, { error: 'serviceUnavailable' })
     // The billing Worker failing outright is a plain 503 too.
     answer = () => { throw new Error('billing Worker down') }
-    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly' }, 503)).value, { error: 'serviceUnavailable' })
+    assert.deepEqual((await owner.post('billing/checkout', { plan: 'monthly', country: 'US' }, 503)).value, { error: 'serviceUnavailable' })
 
     // Each one is a call to the payment provider: ten a minute an account.
     answer = null
     const busy = await person(app)
+    // The minute is a fixed window on the wall clock (`rate`), so a burst that straddles its end
+    // starts counting again from one and the eleventh call goes through (CI run 43418583234). The
+    // account's window is opened here, empty and an hour long, so all eleven calls count in ONE
+    // window whatever the clock reads; the limit they meet is still the relay's own.
+    const minute = sha(`billing:${busy.accountId}`)
+    await app.db.prepare('INSERT INTO rate_limits(id,hits,expires_at) VALUES(?,0,?)').bind(minute, Date.now() + 3600000).run()
     for (let i = 0; i < 10; i++) await busy.post('billing/portal', {})
-    assert.deepEqual((await busy.post('billing/checkout', { plan: 'monthly' }, 429)).value, { error: 'tryLater' })
+    assert.deepEqual((await busy.post('billing/checkout', { plan: 'monthly', country: 'US' }, 429)).value, { error: 'tryLater' })
+    // And they were counted in that window: a refused call is not counted.
+    assert.deepEqual(await app.db.prepare('SELECT hits FROM rate_limits WHERE id=?').bind(minute).first(), { hits: 10 })
 
     // Bound or not, the relay still serves no webhook.
     assert.deepEqual((await owner.post('billing/webhook', {}, 404)).value, { error: 'notFound' })

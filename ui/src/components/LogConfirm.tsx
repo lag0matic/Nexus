@@ -2,12 +2,15 @@
 // string comes from the catalog; a hardcoded one fails CI. What does NOT: the band and mode names
 // in the sub-heading and the `—` placeholders, which are data and a glyph, not prose.
 
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import type { LoggedQso } from '../types'
 import { t } from '../i18n'
 import { FtStopControl } from './FtStopControl'
+import { STOP_CONTROL } from './StopLayer'
 import { upperTyped } from '../typedInput'
-import { IotaPrefillField, iotaInvalid, iotaToLog, useIotaPrefill, type IotaOfferData } from './Iota'
+import { IotaPrefillField, iotaInvalid, iotaToLog, useIotaIslandPick, useIotaPrefill, type IotaOfferData } from './Iota'
+import { withIotaIsland } from '../features/iotaGroups'
+import { surfaceGet, surfaceSet } from '../features/windowScope'
 
 /** WSJT-X's Log QSO dialog's propagation modes (`widgets/logqso.cpp`, `prop_modes`): the ADIF
  *  `PROP_MODE` enumeration values, in its order. SAT is not here: it is offered only on a contact
@@ -63,6 +66,172 @@ function propModeName(code: string): string {
   }
 }
 
+/** The room the card keeps from a stop control, and from the window's edge (CSS px). */
+export const CLEAR = 8
+
+/** The card's stock width, and the narrowest the operator may make it (CSS px, #551). */
+export const LOG_PROMPT_STOCK_W = 420
+/** Where the width the operator dragged it to is kept, per window. */
+const WIDTH_KEY = 'nexus.logPrompt.width'
+
+/** A width (the one saved, or one being dragged to) fitted into a window `winW` CSS px wide: no
+ *  narrower than the stock width, no wider than the window less its edge room. A window narrower
+ *  than the stock card gets the window (the CSS cap narrows it further, as it always did). Not a
+ *  number: the stock width. */
+export function fitLogPromptWidth(px: number | null, winW: number): number {
+  const want = px != null && Number.isFinite(px) ? Math.max(LOG_PROMPT_STOCK_W, Math.round(px)) : LOG_PROMPT_STOCK_W
+  return winW > 0 ? Math.max(Math.min(want, winW - 2 * CLEAR), Math.min(LOG_PROMPT_STOCK_W, winW - 2 * CLEAR)) : want
+}
+
+/** The width saved, as a number, or null. */
+function savedWidth(): number | null {
+  const v = surfaceGet(WIDTH_KEY)
+  const n = v == null || v.trim() === '' ? NaN : Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+/** A box in the window's own (visual) pixels. */
+interface Rect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+/** Where the card stands: the backdrop's padding is the window around the room it keeps, and the card's own box. */
+interface Placement {
+  backdrop: CSSProperties
+  card: CSSProperties
+}
+
+/**
+ * THE CARD STANDS CLEAR OF EVERY STOP CONTROL (2026-11-13). Centred and capped to the window's height, at 1366×768
+ * with Windows or Nexus at 175 % the card stood over each cockpit's Stop TX (and RTTY's, PSK's, JTTY's and SSTV's own
+ * stops). The stop layer (StopLayer) draws a stop's mirror over whatever covers it, so the mirror stood over the
+ * card's own boxes, and a click meant for one of them was a Stop TX (measured in Chrome on every cockpit).
+ *
+ * So while the card is open it measures every stop control on screen (`STOP_CONTROL`, never the card's own and never a
+ * mirror) and keeps to the largest room of the window that holds none of them: above the highest stop, below the
+ * lowest, left of the leftmost, right of the rightmost, or between two of them side by side. The room chosen gives the
+ * card the most area: its width up to its own (420 px stock, or what the operator widened it to), the room's whole height. Not its content's height: a card that
+ * grows (the IOTA box's island picker) never hops to another room. The room is the backdrop's padding, so the backdrop's
+ * own centring stands the card in it whatever its content does; the card is no wider than the room and no taller (it
+ * scrolls inside, as it did under its window-height cap). With no stop on screen (the Logbook, Settings, a test with
+ * no layout) nothing is set and the card is centred as before.
+ *
+ * MEASURED AGAIN WHILE IT IS OPEN (2026-11-13), not only as it opens: when the window changes size, when a stop control
+ * changes size, and when anything in the document changes outside the prompt (a cockpit going keyed or alarmed moves
+ * its strip, and Stop TX with it; a stop appears; the font or the zoom changes). Once a frame at most, and never for
+ * the prompt's own move, so a measure cannot set off another. The card is the same element throughout, so the box the
+ * operator is typing in keeps the focus and the card its scroll.
+ */
+function useClearOfStops(backdrop: RefObject<HTMLDivElement | null>, card: RefObject<HTMLDivElement | null>, cardW: number): Placement | undefined {
+  const [place, setPlace] = useState<Placement | undefined>(undefined)
+  useLayoutEffect(() => {
+    const b = backdrop.current
+    const c = card.current
+    if (!b || !c) return
+    const measure = () => {
+      const win = b.getBoundingClientRect()
+      // The app's zoom: the card is laid out in CSS px inside `.app`, the rects are the window's own.
+      const z = b.offsetWidth > 0 ? win.width / b.offsetWidth : 1
+      const stops: Rect[] = [...document.querySelectorAll<HTMLElement>(STOP_CONTROL)]
+        .filter((e) => !c.contains(e) && !e.closest('[data-stop-mirror], [hidden]'))
+        .map((e) => e.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0 && r.right > win.left && r.left < win.right && r.bottom > win.top && r.top < win.bottom)
+      if (stops.length === 0) {
+        setPlace((p) => (p === undefined ? p : undefined))
+        return
+      }
+      const g = CLEAR * z
+      const L = win.left + g
+      const T = win.top + g
+      const R = win.right - g
+      const B = win.bottom - g
+      const rooms: Rect[] = [
+        { left: L, top: T, right: R, bottom: Math.min(...stops.map((r) => r.top)) - g },
+        { left: L, top: Math.max(...stops.map((r) => r.bottom)) + g, right: R, bottom: B },
+        { left: L, top: T, right: Math.min(...stops.map((r) => r.left)) - g, bottom: B },
+        { left: Math.max(...stops.map((r) => r.right)) + g, top: T, right: R, bottom: B },
+      ]
+      // Between two stops side by side, the whole height: the strip's Stop TX on the left, a dock's stop on the right.
+      const byX = [...stops].sort((a, d) => a.left - d.left)
+      let reach = byX[0].right
+      for (const r of byX.slice(1)) {
+        if (r.left - g > reach + g) rooms.push({ left: reach + g, top: T, right: r.left - g, bottom: B })
+        reach = Math.max(reach, r.right)
+      }
+      const wantW = cardW * z
+      const area = (r: Rect) => Math.max(0, Math.min(r.right - r.left, wantW)) * Math.max(0, r.bottom - r.top)
+      const best = rooms.reduce((a, d) => (area(d) > area(a) ? d : a))
+      const px = (v: number) => Math.max(0, Math.floor(v / z))
+      const next: Placement = {
+        backdrop: {
+          paddingLeft: px(best.left - win.left),
+          paddingTop: px(best.top - win.top),
+          paddingRight: px(win.right - best.right),
+          paddingBottom: px(win.bottom - best.bottom),
+        },
+        card: { width: px(Math.min(best.right - best.left, wantW)), maxHeight: px(best.bottom - best.top) },
+      }
+      setPlace((p) => (p && JSON.stringify(p) === JSON.stringify(next) ? p : next))
+    }
+    // At most one measure a frame, however many changes ask for it.
+    let frame = 0
+    const later = () => {
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0
+        measureAndWatch()
+      })
+    }
+    // A stop control that grows or shrinks, and the backdrop (the window, in the app's zoom). Each measure adds the stops
+    // on screen then (one that appears is a change to the document, below), each once: a box is reported as soon as
+    // it is first watched, so watching it again every measure would measure every frame. The backdrop by its border
+    // box: its padding is the card's own move.
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(later)
+    const watched = new Set<Element>()
+    const watch = () => {
+      if (!ro) return
+      const now = new Set<Element>([b, ...[...document.querySelectorAll(STOP_CONTROL)].filter((e) => !c.contains(e))])
+      for (const e of watched) if (!now.has(e)) {
+        ro.unobserve(e)
+        watched.delete(e)
+      }
+      for (const e of now) if (!watched.has(e)) {
+        ro.observe(e, { box: 'border-box' })
+        watched.add(e)
+      }
+    }
+    // A stop that moves or appears without changing size: the cockpit going keyed or alarmed, a strip growing, the
+    // font or the zoom changed. Every one of them is a change to the document. Not the prompt's own (the backdrop's
+    // padding when the card moves, what is typed into it) nor the stop layer's mirrors, which follow the card: a
+    // measure that moves the card never asks for another, so it cannot loop.
+    const mo = new MutationObserver((records) => {
+      for (const r of records) {
+        const el = r.target instanceof Element ? r.target : r.target.parentElement
+        if (el && !b.contains(el) && !el.closest('.stop-layer')) {
+          later()
+          return
+        }
+      }
+    })
+    mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+    function measureAndWatch() {
+      measure()
+      watch()
+    }
+    measureAndWatch()
+    window.addEventListener('resize', later)
+    return () => {
+      cancelAnimationFrame(frame)
+      ro?.disconnect()
+      mo.disconnect()
+      window.removeEventListener('resize', later)
+    }
+  }, [backdrop, card, cardW])
+  return place
+}
+
 interface Props {
   /** The completed contact awaiting confirm-before-log. */
   record: LoggedQso
@@ -110,6 +279,8 @@ export function LogConfirm({ record, onConfirm, onDiscard, waiting = 0, autoLogg
     ? (record.ota?.iota ?? null)
     : null
   const iotaPrefill = useIotaPrefill(call, iota, setIota, undefined, false, heldFill)
+  // The island within that group: only the operator's pick from its list, never filled.
+  const [island, setIsland] = useIotaIslandPick(iota)
 
   // RST is a free string now (CW "599" / phone "59" / digital "-12"); just trim.
   const parseRst = (v: string): string | null => {
@@ -133,7 +304,47 @@ export function LogConfirm({ record, onConfirm, onDiscard, waiting = 0, autoLogg
       myGrid: myGrid.trim().toUpperCase() || null,
       propMode: propMode || null,
       ota: { ...record.ota, iota: iotaToLog(iota) },
+      extra: withIotaIsland(record.extra, iotaToLog(iota) ? island : null),
     }, iotaPrefill.taken)
+  }
+
+  const backdropRef = useRef<HTMLDivElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  // THE WIDTH THE OPERATOR GAVE IT (#551): the stock 420 px until they drag the edge handle. The width
+  // saved is fitted into this window when the prompt opens (the layout contract: a size kept from a
+  // bigger screen is clamped on load, not only while dragging), before the first paint.
+  const [cardW, setCardW] = useState(LOG_PROMPT_STOCK_W)
+  useLayoutEffect(() => {
+    setCardW(fitLogPromptWidth(savedWidth(), backdropRef.current?.offsetWidth ?? 0))
+  }, [])
+  const place = useClearOfStops(backdropRef, cardRef, cardW)
+  // The edge handle. The card stands centred, so its edge moves half of what its width does: a drag
+  // of d widens it by 2d, and the edge stays under the pointer. In the app's zoom (`z`, the window's
+  // pixels per CSS px). The pointer is captured, and the press never takes the focus (preventDefault),
+  // so the box being typed in keeps it; the handle is no Tab stop.
+  const drag = useRef<{ x: number; w: number; z: number; win: number } | null>(null)
+  const widenStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    const b = backdropRef.current
+    const win = b?.offsetWidth ?? 0
+    const r = b?.getBoundingClientRect()
+    const z = r && r.width > 0 && win > 0 ? r.width / win : 1
+    drag.current = { x: e.clientX, w: cardW, z, win }
+    e.currentTarget.setPointerCapture?.(e.pointerId)
+  }
+  const widenMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = drag.current
+    if (!d) return
+    setCardW(fitLogPromptWidth(d.w + (2 * (e.clientX - d.x)) / d.z, d.win))
+  }
+  const widenEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = drag.current
+    if (!d) return
+    drag.current = null
+    const w = fitLogPromptWidth(d.w + (2 * (e.clientX - d.x)) / d.z, d.win)
+    setCardW(w)
+    surfaceSet(WIDTH_KEY, String(w))
   }
 
   // Watts, as the log writes TX_PWR; anything that is not a positive number sends nothing.
@@ -142,136 +353,174 @@ export function LogConfirm({ record, onConfirm, onDiscard, waiting = 0, autoLogg
     return v.trim() !== '' && Number.isFinite(w) && w > 0 ? w : null
   }
 
+  // Log and Discard hold to the bottom of the card while it scrolls (styles.css, `.log-prompt
+  // .logconfirm-actions`), so whatever is scrolled to its end — `scrollIntoView`, a focus moving into the
+  // IOTA box — would land under them. The card keeps that much clear (`scroll-padding-bottom`): the
+  // row's whole height, since scrolled to its end the row sits in its place, bottom padding and all.
+  const actionsRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const row = actionsRef.current
+    const card = row?.parentElement
+    if (!row || !card) return
+    const apply = () => card.style.setProperty('--log-prompt-actions-h', `${row.offsetHeight}px`)
+    apply()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(apply)
+    ro.observe(row)
+    return () => ro.disconnect()
+  }, [])
+
   return (
-    <div className="logconfirm-backdrop" role="dialog" aria-modal="true" aria-label={t('logPrompt.aria')}>
-      <div className="logconfirm">
-        <div className="logconfirm-head">
-          <h2>{t('logPrompt.title')}</h2>
-          <span className="logconfirm-sub">
-            {record.band} · {record.mode}
-          </span>
+    <div ref={backdropRef} className="logconfirm-backdrop" role="dialog" aria-modal="true" aria-label={t('logPrompt.aria')} style={place?.backdrop}>
+      {/* The frame holds the card and its edge handle: the card scrolls, the frame does not, so the
+          handle stays on the card's edge however far the card is scrolled. */}
+      <div className="logconfirm-frame">
+        <div
+          ref={cardRef}
+          className="logconfirm log-prompt"
+          style={{ '--log-prompt-w': `${cardW}px`, ...place?.card } as CSSProperties}
+        >
+          <div className="logconfirm-head">
+            <h2>{t('logPrompt.title')}</h2>
+            <span className="logconfirm-sub">
+              {record.band} · {record.mode}
+            </span>
+          </div>
+
+          {/* The queue behind this contact. An operator who logs one and sees another appear
+              should have been told it was coming. */}
+          {waiting > 0 && (
+            <p className="logconfirm-waiting" role="status">
+              {t('logPrompt.waiting', { count: waiting })}
+            </p>
+          )}
+
+          {/* A contact the queue logged at its cap, unreviewed. It is in the log, the connectors
+              will upload it and LoTW will carry it under the operator's certificate, so this is a
+              WARNING, not a note — and it belongs here rather than only in the Connections log,
+              because this popup is where the operator comes back to. */}
+          {autoLogged > 0 && (
+            <p className="logconfirm-autologged" role="alert">
+              {t('logPrompt.autoLogged', { count: autoLogged })}
+            </p>
+          )}
+
+          <div className="logconfirm-grid">
+            <label>
+              <span>{t('logPrompt.call.label')}</span>
+              <input
+                className="mono"
+                value={call}
+                autoFocus
+                onChange={(e) => setCall(upperTyped(e.target))}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.grid.label')}</span>
+              <input
+                className="mono"
+                value={grid}
+                maxLength={6}
+                placeholder="—"
+                onChange={(e) => setGrid(upperTyped(e.target))}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.rstSent.label')}</span>
+              <input
+                className="mono"
+                value={rstSent}
+                placeholder="—"
+                onChange={(e) => setRstSent(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.rstRcvd.label')}</span>
+              <input
+                className="mono"
+                value={rstRcvd}
+                placeholder="—"
+                onChange={(e) => setRstRcvd(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.power.label')}</span>
+              <input
+                className="mono"
+                value={power}
+                inputMode="decimal"
+                placeholder="—"
+                onChange={(e) => setPower(e.target.value)}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.operator.label')}</span>
+              <input
+                className="mono"
+                value={operator}
+                placeholder="—"
+                onChange={(e) => setOperator(upperTyped(e.target))}
+              />
+            </label>
+            <label>
+              <span>{t('logPrompt.myGrid.label')}</span>
+              <input
+                className="mono"
+                value={myGrid}
+                maxLength={10}
+                placeholder="—"
+                onChange={(e) => setMyGrid(upperTyped(e.target))}
+              />
+            </label>
+            <label className="logconfirm-propmode" title={t('logPrompt.propMode.hint')}>
+              <span>{t('logPrompt.propMode.label')}</span>
+              <select value={propMode} onChange={(e) => setPropMode(e.target.value)}>
+                <option value="">—</option>
+                {record.propMode === 'SAT' && (
+                  <option value="SAT">{propModeName('SAT')}</option>
+                )}
+                {PROP_MODES.map((code) => (
+                  <option key={code} value={code}>
+                    {propModeName(code)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="logconfirm-comment">
+              <span>{t('logPrompt.comment.label')}</span>
+              <input
+                value={comment}
+                placeholder="—"
+                onChange={(e) => setComment(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <IotaPrefillField state={iotaPrefill} value={iota} island={{ value: island, onChange: setIsland }} />
+
+          <div className="logconfirm-actions" ref={actionsRef}>
+            {onStop && <FtStopControl onHaltTx={onStop} />}
+            <button type="button" className="logconfirm-discard" onClick={onDiscard}>
+              {t('logPrompt.discard')}
+            </button>
+            <button type="button" className="logconfirm-log" onClick={confirm} disabled={!call.trim() || iotaBad}>
+              {t('logPrompt.log')}
+            </button>
+          </div>
         </div>
-
-        {/* The queue behind this contact. An operator who logs one and sees another appear
-            should have been told it was coming. */}
-        {waiting > 0 && (
-          <p className="logconfirm-waiting" role="status">
-            {t('logPrompt.waiting', { count: waiting })}
-          </p>
-        )}
-
-        {/* A contact the queue logged at its cap, unreviewed. It is in the log, the connectors
-            will upload it and LoTW will carry it under the operator's certificate, so this is a
-            WARNING, not a note — and it belongs here rather than only in the Connections log,
-            because this popup is where the operator comes back to. */}
-        {autoLogged > 0 && (
-          <p className="logconfirm-autologged" role="alert">
-            {t('logPrompt.autoLogged', { count: autoLogged })}
-          </p>
-        )}
-
-        <div className="logconfirm-grid">
-          <label>
-            <span>{t('logPrompt.call.label')}</span>
-            <input
-              className="mono"
-              value={call}
-              autoFocus
-              onChange={(e) => setCall(upperTyped(e.target))}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.grid.label')}</span>
-            <input
-              className="mono"
-              value={grid}
-              maxLength={6}
-              placeholder="—"
-              onChange={(e) => setGrid(upperTyped(e.target))}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.rstSent.label')}</span>
-            <input
-              className="mono"
-              value={rstSent}
-              placeholder="—"
-              onChange={(e) => setRstSent(e.target.value)}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.rstRcvd.label')}</span>
-            <input
-              className="mono"
-              value={rstRcvd}
-              placeholder="—"
-              onChange={(e) => setRstRcvd(e.target.value)}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.power.label')}</span>
-            <input
-              className="mono"
-              value={power}
-              inputMode="decimal"
-              placeholder="—"
-              onChange={(e) => setPower(e.target.value)}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.operator.label')}</span>
-            <input
-              className="mono"
-              value={operator}
-              placeholder="—"
-              onChange={(e) => setOperator(upperTyped(e.target))}
-            />
-          </label>
-          <label>
-            <span>{t('logPrompt.myGrid.label')}</span>
-            <input
-              className="mono"
-              value={myGrid}
-              maxLength={10}
-              placeholder="—"
-              onChange={(e) => setMyGrid(upperTyped(e.target))}
-            />
-          </label>
-          <label title={t('logPrompt.propMode.hint')}>
-            <span>{t('logPrompt.propMode.label')}</span>
-            <select value={propMode} onChange={(e) => setPropMode(e.target.value)}>
-              <option value="">—</option>
-              {record.propMode === 'SAT' && (
-                <option value="SAT">{propModeName('SAT')}</option>
-              )}
-              {PROP_MODES.map((code) => (
-                <option key={code} value={code}>
-                  {propModeName(code)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="logconfirm-comment">
-            <span>{t('logPrompt.comment.label')}</span>
-            <input
-              value={comment}
-              placeholder="—"
-              onChange={(e) => setComment(e.target.value)}
-            />
-          </label>
-        </div>
-
-        <IotaPrefillField state={iotaPrefill} value={iota} />
-
-        <div className="logconfirm-actions">
-          {onStop && <FtStopControl onHaltTx={onStop} />}
-          <button type="button" className="logconfirm-discard" onClick={onDiscard}>
-            {t('logPrompt.discard')}
-          </button>
-          <button type="button" className="logconfirm-log" onClick={confirm} disabled={!call.trim() || iotaBad}>
-            {t('logPrompt.log')}
-          </button>
-        </div>
+        <div
+          className="logconfirm-widen"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('logPrompt.widen.aria')}
+          title={t('logPrompt.widen.title')}
+          tabIndex={-1}
+          onPointerDown={widenStart}
+          onMouseDown={(e) => e.preventDefault()}
+          onPointerMove={widenMove}
+          onPointerUp={widenEnd}
+          onPointerCancel={widenEnd}
+        />
       </div>
     </div>
   )

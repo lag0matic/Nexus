@@ -55,7 +55,8 @@ export interface RemoteEnv {
 /** The billing Worker's RPC methods, as that Worker defines them: each answers `{ url }` (`cancel`:
  *  `{ cancelled }`) or `{ error, status }`. */
 export interface BillingService {
-  checkout(accountId: string, plan: 'monthly' | 'annual'): Promise<unknown>
+  /** `country`: the billing country the page asked for, an ISO 3166-1 alpha-2 code (countries.ts). */
+  checkout(accountId: string, plan: 'monthly' | 'annual', country: string): Promise<unknown>
   portal(accountId: string): Promise<unknown>
   /** Ends the account's live subscription at once, and closes its checkouts that could still be paid,
    *  answering `{ cancelled }` only once the payment provider shows nothing left that can charge. */
@@ -70,6 +71,13 @@ export function requireValue(ok: unknown, code = 'accessDenied', status = 403): 
 }
 export const uuid = () => crypto.randomUUID()
 export const secret = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('')
+/** HMAC-SHA-256 of `value` under `key`, lowercase hex: how trial markers, the licence copy and an
+ *  account's mail domain are kept, so none of them can be reversed by guessing from a public list. */
+export async function hmac(key: string, value: string): Promise<string> {
+  const secret = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', secret, new TextEncoder().encode(value))),
+    b => b.toString(16).padStart(2, '0')).join('')
+}
 export async function digest(value: string): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
     b => b.toString(16).padStart(2, '0')).join('')
@@ -166,20 +174,138 @@ export function mailbox(address: string): string {
   return `${local}@${domain}`
 }
 
+/** The large public mailbox providers: every address there is an account of its own, made and verified
+ *  one at a time, so a trial from one is never counted against its domain (`mailDomain`). A guess about
+ *  which domains are public, kept short on purpose: a domain missing here is only counted, never refused
+ *  more than `trial-identity.ts` DOMAIN_TRIALS allows. arrl.net is the ARRL's forwarding service, which
+ *  many US amateurs sign in with, and ampr.org is AMPRNet's, which gives each amateur an address (or a
+ *  host name under it) of their own. */
+const PUBLIC_MAIL_DOMAINS = new Set(['gmail.com', 'outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'yahoo.com',
+  'ymail.com', 'icloud.com', 'me.com', 'mac.com', 'aol.com', 'proton.me', 'protonmail.com', 'pm.me', 'gmx.com',
+  'mail.com', 'fastmail.com', 'zoho.com', 'comcast.net', 'att.net', 'sbcglobal.net', 'verizon.net', 'cox.net',
+  'charter.net', 'earthlink.net', 'arrl.net', 'ampr.org'])
+/** Second-level suffixes a country's own registry sells names under, where the domain a person registers is
+ *  one label deeper (`shack.co.uk`, not `co.uk`). An explicit list of real registry pairs, taken from the
+ *  ICANN section of the Public Suffix List (https://publicsuffix.org/list/), limited to the commonly used
+ *  ones of the larger registries. A pair is listed only when that registry itself sells names under it:
+ *  `co.de` is a name somebody registered under .de, so it is not here. */
+const REGISTRY_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'ltd.uk', 'plc.uk', 'me.uk', 'net.uk', 'sch.uk', 'nhs.uk', 'police.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
+  'co.nz', 'net.nz', 'org.nz', 'ac.nz', 'govt.nz', 'school.nz', 'gen.nz', 'kiwi.nz', 'maori.nz', 'geek.nz',
+  'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'ad.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp',
+  'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br',
+  'co.za', 'org.za', 'net.za', 'ac.za', 'gov.za', 'web.za',
+  'com.mx', 'net.mx', 'org.mx', 'edu.mx', 'gob.mx',
+  'com.ar', 'net.ar', 'org.ar', 'gob.ar',
+  'co.in', 'net.in', 'org.in', 'ac.in', 'gov.in', 'firm.in', 'gen.in', 'ind.in',
+  'co.kr', 'or.kr', 'ne.kr', 'ac.kr', 'go.kr',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
+  'com.hk', 'net.hk', 'org.hk', 'edu.hk', 'gov.hk',
+  'com.tw', 'net.tw', 'org.tw', 'edu.tw', 'gov.tw', 'idv.tw',
+  'com.sg', 'net.sg', 'org.sg', 'edu.sg', 'gov.sg',
+  'co.il', 'org.il', 'net.il', 'ac.il', 'gov.il',
+  'com.tr', 'net.tr', 'org.tr', 'edu.tr', 'gov.tr',
+  'com.ph', 'net.ph', 'org.ph', 'com.my', 'net.my', 'org.my',
+  'co.id', 'or.id', 'ac.id', 'go.id', 'web.id', 'net.id',
+  'co.th', 'in.th', 'or.th', 'ac.th', 'go.th',
+  'com.pl', 'net.pl', 'org.pl', 'com.ua', 'net.ua', 'org.ua',
+])
+/** The domain a person registers, for a host name: its last three labels when its last two are a registry
+ *  suffix (REGISTRY_SUFFIXES), otherwise its last two. So every subdomain of one registration
+ *  (`x1.club.example`, `x2.club.example`, a wildcard mail exchanger's endless supply) is the one domain
+ *  `club.example`, `x1.co.de` and `x2.co.de` are the one `co.de`, and `shack.co.uk` and `other.co.uk`
+ *  stay two.
+ *
+ *  Not the whole public-suffix list, on purpose: that is a dependency the Worker would carry and keep
+ *  fresh for one count. A real suffix missing here is taken as two labels, which merges its registrants
+ *  into one count: it can refuse more trials on such a domain, never fewer. */
+export function registrableDomain(host: string): string {
+  const labels = host.split('.').filter(Boolean)
+  const keep = labels.length >= 3 && REGISTRY_SUFFIXES.has(labels.slice(-2).join('.')) ? 3 : 2
+  return labels.slice(-keep).join('.')
+}
+/** The registrable domain of a mailbox (`mailbox()`), or null for a public provider's or an address with
+ *  none: what a trial is counted against when the trial identity is required. */
+export function mailDomain(normalised: string): string | null {
+  const at = normalised.lastIndexOf('@'), domain = at < 1 ? '' : registrableDomain(normalised.slice(at + 1))
+  return domain && !PUBLIC_MAIL_DOMAINS.has(domain) ? domain : null
+}
+
 /** What a newly signed-in device is, for the owner notice (the 2026-10-23 sign-in decision): who it belongs to, which
- *  station, and how to recognise it. `toEmail` is the STATION OWNER's verified address, read
- *  transiently and never stored; `null` when the owner's address is not available on this sign-in —
- *  a guest's sign-in carries the guest's address, not the owner's — which turns the notice into a
- *  no-op (nothing is sent, `sent_at` stays null, the device stays held: "no email, no unlock"). */
+ *  station, and how to recognise it. `ownerSignIn` is the verified address on the STATION OWNER's own
+ *  sign-in, or `null` for anyone else's (a guest's carries the guest's address). It is never where the
+ *  notice goes (`noticeAddress`): it can only be the first capture of the account's own address. `null`
+ *  with nothing captured turns the notice into a no-op (nothing is sent, `sent_at` stays null, the
+ *  device stays held: "no email, no unlock"). */
 export interface DeviceAddedNotice {
   accountId: string
   stationId: string
   deviceId: string
-  toEmail: string | null
+  ownerSignIn: string | null
   stationName: string
   deviceName: string
   kind: string
 }
+/** Where the owner notice goes (security review 2026-11-12, M4): the address the account was made
+ *  with, never whatever address a sign-in carries now. The notice lifts the station's transmit hold, so
+ *  someone who can change the verified address at the identity provider must not be able to send it to
+ *  themselves. `accounts.notice_address` holds it, written once, from a sign-in whose exact address
+ *  is the one the account was bound with (`email_hash`, written at the account's first verified sign-in
+ *  and never overwritten); afterwards only by a change the owner proved with a code mailed to the new
+ *  address and waited out (`takeNoticeChange`), and deletion clears it. No address captured and none
+ *  matching: `null`, and the device stays held. */
+async function noticeAddress(env: RemoteEnv, accountId: string, ownerSignIn: string, now: number): Promise<string | null> {
+  await takeNoticeChange(env, accountId, now)
+  return captureNoticeAddress(env, accountId, ownerSignIn)
+}
+/** The account's notice address, captured first if it has none yet and `ownerSignIn` (the owner's own
+ *  verified sign-in address) is exactly the one the account was made with; null otherwise. */
+export async function captureNoticeAddress(env: RemoteEnv, accountId: string, ownerSignIn: string | null): Promise<string | null> {
+  const row = await env.DB.prepare('SELECT notice_address, email_hash FROM accounts WHERE id=?')
+    .bind(accountId).first<{ notice_address: string | null; email_hash: string | null }>()
+  if (row?.notice_address) return row.notice_address
+  if (!ownerSignIn || !row?.email_hash || await digest(`email:${ownerSignIn}`) !== row.email_hash) return null
+  await env.DB.prepare('UPDATE accounts SET notice_address=? WHERE id=? AND notice_address IS NULL AND email_hash=?')
+    .bind(ownerSignIn, accountId, row.email_hash).run()
+  return ownerSignIn
+}
+
+/** A change of the notice address the owner proved and waited out (index.ts, account/notice/*), made the
+ *  account's notice address now, but only in place of the address that was warned of it
+ *  (`warned_address`): a change whose warned address is no longer the notice address is dropped, never
+ *  applied over an address nobody told. Nothing else: no notice is sent, re-sent or marked sent, so no
+ *  device's hold moves because the address did. Before that, the address stays as it was. */
+export async function takeNoticeChange(env: RemoteEnv, accountId: string, now: number): Promise<void> {
+  const ready = `SELECT address FROM notice_changes c WHERE c.account_id=accounts.id AND c.verified_at IS NOT NULL AND c.effective_at<=?
+    AND c.warned_address IS accounts.notice_address`
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE accounts SET notice_address=(${ready}) WHERE id=? AND EXISTS(${ready})`).bind(now, accountId, now),
+    // Taken over, or confirmed against an address that is no longer the notice address: gone either way.
+    env.DB.prepare(`DELETE FROM notice_changes WHERE account_id=? AND verified_at IS NOT NULL AND (effective_at<=?
+      OR warned_address IS NOT (SELECT notice_address FROM accounts WHERE id=?))`).bind(accountId, now, accountId),
+    // Never confirmed and its code run out: it holds only an address someone typed, perhaps not the owner's.
+    env.DB.prepare('DELETE FROM notice_changes WHERE account_id=? AND verified_at IS NULL AND expires_at<=?').bind(accountId, now),
+  ])
+}
+
+/** One mail through the notice provider (`OWNER_NOTICE_*`), and whether the provider accepted it (a 2xx).
+ *  False, never a throw, for no provider, a refusal or a network failure. */
+export async function sendMail(env: RemoteEnv, to: string, subject: string, text: string): Promise<boolean> {
+  const key = env.OWNER_NOTICE_API_KEY, from = env.OWNER_NOTICE_FROM
+  if (!key || !from) return false
+  try {
+    const res = await fetch(env.OWNER_NOTICE_ENDPOINT || 'https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from, to, subject, text }),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
 /** Email the account holder that a device was added to their Nexus Remote account by a sign-in
  *  (the 2026-10-23 sign-in decision). The durable `notices` row is written FIRST and is the
  *  precondition the station's transmit hold lifts against; delivery (who/when/which station, how to
@@ -191,7 +317,8 @@ export interface DeviceAddedNotice {
  *  but no mail is sent and `sent_at` stays null. `sent_at` is set ONLY when the provider accepts the
  *  send (a 2xx); a rejection or a network failure leaves it null. Since `notified` is `sent_at IS
  *  NOT NULL`, each of these leaves the device held ("no email, no unlock", operator 2026-10-24). The
- *  real key is never committed and no live mail is sent here; the address is used once and dropped. */
+ *  real key is never committed and no live mail is sent here. The address it goes to is the account's
+ *  own (`noticeAddress`), never the sign-in's. */
 export async function deviceAddedNotice(env: RemoteEnv, notice: DeviceAddedNotice, now: number): Promise<void> {
   // The DURABLE ENQUEUE comes first: one `notices` row a device, the record the station's transmit
   // hold lifts against (the native list surfaces its existence as `notified`). A store error leaves
@@ -204,7 +331,11 @@ export async function deviceAddedNotice(env: RemoteEnv, notice: DeviceAddedNotic
     return
   }
   const key = env.OWNER_NOTICE_API_KEY, from = env.OWNER_NOTICE_FROM
-  if (!key || !from || !notice.toEmail) return
+  // Only on the owner's own sign-in, as before: a guest's adds notify nobody, and stay held.
+  if (!key || !from || !notice.ownerSignIn) return
+  let to: string | null
+  try { to = await noticeAddress(env, notice.accountId, notice.ownerSignIn, now) } catch { return }
+  if (!to) return
   const manage = `${env.PUBLIC_REMOTE_ORIGIN}/remote/`
   const text =
     `A device was just added to your Nexus Remote account by signing in.\n\n` +
@@ -217,23 +348,7 @@ export async function deviceAddedNotice(env: RemoteEnv, notice: DeviceAddedNotic
   // the station's transmit hold lifts against — is `sent_at IS NOT NULL`, so a rejection (401/422/
   // a 5xx) or a network failure leaves `sent_at` null and the device held past its window until a
   // shack Approve ("no email, no unlock", operator 2026-10-24).
-  let accepted = false
-  try {
-    const res = await fetch(env.OWNER_NOTICE_ENDPOINT || 'https://api.resend.com/emails', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({
-        from,
-        to: notice.toEmail,
-        subject: 'A device was added to your Nexus Remote account',
-        text,
-      }),
-    })
-    accepted = res.ok
-  } catch {
-    accepted = false
-  }
-  if (!accepted) return
+  if (!await sendMail(env, to, 'A device was added to your Nexus Remote account', text)) return
   await env.DB.prepare('UPDATE notices SET sent_at=? WHERE device_id=? AND sent_at IS NULL')
     .bind(now, notice.deviceId).run()
 }
@@ -308,15 +423,22 @@ async function signedIn(request: Request, env: RemoteEnv, now: number, clientId:
   // same `email:` prefix, so for an address that is already normal the two are identical.
   const emailHash = email ? await digest(`email:${email}`) : null
   const mailboxHash = email ? await digest(`email:${mailbox(email)}`) : null
-  await env.DB.prepare('INSERT OR IGNORE INTO accounts(id, issuer, subject, email_hash, mailbox_hash) VALUES(?,?,?,?,?)')
-    .bind(uuid(), env.AUTH0_ISSUER, subject, emailHash, mailboxHash).run()
+  // The mailbox's domain, for the per-domain trial count; none for a public provider's. Kept as an HMAC
+  // under the trial key, never a bare hash: domains are few and public (a vanity domain is often the
+  // callsign), so a bare hash gives the domain back to anyone with a copy of the database. Nothing is kept
+  // without the key, and nothing needs it then: the count is read only while the identity is required.
+  const domain = email && env.TRIAL_KEY ? mailDomain(mailbox(email)) : null
+  const domainHash = domain ? await hmac(env.TRIAL_KEY!, `domain:${domain}`) : null
+  await env.DB.prepare('INSERT OR IGNORE INTO accounts(id, issuer, subject, email_hash, mailbox_hash, domain_hash) VALUES(?,?,?,?,?,?)')
+    .bind(uuid(), env.AUTH0_ISSUER, subject, emailHash, mailboxHash, domainHash).run()
   // Backfill only: an account created before these columns, or before its provider supplied a
   // verified address, learns its hashes on the next sign-in. Never overwrites a hash, and never
   // with null, so a provider that stops sending the claim cannot quietly unpick an account's identity.
   if (emailHash) {
-    await env.DB.prepare(`UPDATE accounts SET email_hash=COALESCE(email_hash, ?), mailbox_hash=COALESCE(mailbox_hash, ?)
-      WHERE issuer=? AND subject=? AND (email_hash IS NULL OR mailbox_hash IS NULL)`)
-      .bind(emailHash, mailboxHash, env.AUTH0_ISSUER, subject).run()
+    await env.DB.prepare(`UPDATE accounts SET email_hash=COALESCE(email_hash, ?), mailbox_hash=COALESCE(mailbox_hash, ?),
+      domain_hash=COALESCE(domain_hash, ?)
+      WHERE issuer=? AND subject=? AND (email_hash IS NULL OR mailbox_hash IS NULL OR (domain_hash IS NULL AND ? IS NOT NULL))`)
+      .bind(emailHash, mailboxHash, domainHash, env.AUTH0_ISSUER, subject, domainHash).run()
   }
   const row = await env.DB.prepare('SELECT id FROM accounts WHERE issuer=? AND subject=?')
     .bind(env.AUTH0_ISSUER, subject).first<{ id: string }>()
@@ -324,9 +446,10 @@ async function signedIn(request: Request, env: RemoteEnv, now: number, clientId:
   // `subject` and `email` ride alongside Identity rather than inside it. The caller destructures
   // them off, so neither reaches the object that index.ts spreads into the browser identity and on
   // into relay socket state - the provider subject is not something the wire needs to carry, and
-  // the plaintext address is kept NOWHERE (only its hashes are stored): `email` is handed to the
-  // caller transiently for the owner-device notice (the 2026-10-23 sign-in decision) and must be used and dropped there,
-  // never stored or sent to the wire.
+  // the address is never sent to the wire. It is stored in `accounts.notice_address` (and a change of it
+  // waiting in `notice_changes`),
+  // the owner's own address for the owner-device notice (the 2026-10-23 sign-in decision), captured
+  // once by `noticeAddress` from a sign-in whose address is the one this account was bound with.
   return { accountId: row.id, expiresAt: until, subject, verified: email !== null, email }
 }
 
@@ -479,8 +602,10 @@ export async function readEntitlement(env: RemoteEnv, accountId: string, now: nu
  *  network for as long as Remote is not switched off for the account, whatever its internet use. The
  *  date is a lease the session renews, never the account's: the observer and stream deadlines taken
  *  from it end the session within one lease of a switch-off, and nothing internet-only reads it. Only
- *  the session's observation, its lease and Stop, and a stream held to the LAN (stream-relay.ts) are
- *  open to such a session (room.ts); every other lane keeps the account's own entitlement. */
+ *  the session itself (with no observation frame), its lease and Stop, and a stream held to the LAN
+ *  (stream-relay.ts) are open to such a session (room.ts); every other lane keeps the account's own
+ *  entitlement. A LAN-only ticket can be asked for from anywhere, so nothing it opens may carry the
+ *  station's data across the relay (security review 2026-11-12, M1). */
 export function lanEntitlement(entitlement: AccountEntitlement, now: number): AccountEntitlement {
   // Named, never "not none": a reading without the field is no permission.
   return { ...entitlement, enabled: entitlement.access === 'lan' || entitlement.access === 'internet', expiresAt: now + OBSERVER_LEASE_MS }

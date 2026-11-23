@@ -230,10 +230,22 @@
      valve (guarded by cockpit-shells.test.ts) turns it into the scrollbar + the sticky
      dock. A floor under a SCROLLING ancestor is the documented safe case; the 18em
      floors this rebuild deleted sat under a CLIPPING one.
-     A KNOB with the stock 18em as its fallback, set in exactly one place: RTTY's short cockpit
+     A KNOB with the stock floor as its fallback, set in exactly one place: RTTY's short cockpit
      (`.rtty-cockpit` below), whose two fill frames stood on a yielding floor of their own before
-     they moved into a region. Every other region floors at 18em. */
-  min-height: var(--cockpit-region-floor, 18em);
+     they moved into a region. Every other region floors at the stock.
+     THE STOCK YIELDS TO A SHORT WINDOW (2026-11-12): 18em, or 30 % of the effective height where that
+     is less. On the smallest supported screen (1366×768 at 175 %, where the app fits itself to 65 %: a
+     674 px effective window) a plain 18em held the scope at its own 8em floor and still overflowed:
+     CW's shell scrolled 15 px, Phone's 20, and the picture in Phone's scope was 10 px. At 30 % both
+     fit and the scope draws 39–63 px. 25 % SINCE THE NOW-BAR TOOK A LINE OF THE TOP BAR (2026-11-13, `.topbar-now`):
+     the cockpit there is 33 px shorter, and at 30 % all of it came out of the scope (Phone's picture 26 → 6 px, CW's
+     41 → 20, waterfalls-probe); at 25 % the feeds and the log give it back (Phone 26, CW 38, JS8 61 px). FT's lower
+     region (styles.css `.cockpit-lower`) yields the same way, to 15 %. The 18em cap is unchanged, so no window from
+     1008 effective px up is touched. And it yields only
+     from 600 effective px up (a STEP on --vh-eff, the chrome's idiom): under that every cockpit's shell
+     scrolls whatever the floor, so yielding buys nothing there, and on a window dragged smaller than any
+     supported screen (900×600 at 175 %) a yielding floor put SSTV's composer warning out of reach. */
+  min-height: var(--cockpit-region-floor, max(min(18em, calc(0.25 * var(--vh-eff))), min(18em, (600px - var(--vh-eff)) * 1000)));
   min-width: 0;
   display: grid;
   gap: var(--space-3);
@@ -626,7 +638,7 @@
    with Stop TX — and the rest of it waits past the foot (`--cockpit-ftstrip-rest`, the strip's height under that line,
    which OperateQsoStrip measures): FT's strip is 300–400 px on a small window at 175 %, taller than the shell's whole
    scrollport there, and parked whole it put its top, and Stop TX, above the window. Where the strip draws a
-   transmitter alarm cell on its second line and the two lines fit the scrollport, that line parks too, so the alarm
+   transmitter alarm cell and the lines down to the cell's fit the scrollport, those lines park too, so the alarm
    stands with Stop TX; otherwise only the first line does. What parks is cleared by a focus: OperateQsoStrip writes its
    rendered height on the shell (`--cockpit-ftstrip-park-h`), which the shells' scroll padding reads. It does not park at the top: a
    strip that tall parked there would cover every pane under it at every scroll position. Above the region's dividers
@@ -736,11 +748,13 @@
    comfortable minimum is the TRACK's, so a row keeps it and the next row stands below: a floor on the face
    alone leaves the track short and the faces overlap. It also gives the stacking flow, where a dial has
    no height of its own, the pane's height. A pane too short for one row scrolls in its body. TxNeedles'
-   LARGE_FACE_FLOOR_EM is this number: the column choice takes no shape whose rows would not fit it. */
+   LARGE_FACE_FLOOR_EM is this number: the column choice takes no shape whose rows would not fit it.
+   4.3em, about 1.24.0's 7em times the face's height against 1.24.0's (35.5 / 59, 4.21em): the dial is half 1.24.0's and the
+   drawing ends at its top (TxNeedles LARGE_DIAL), so a stacking cockpit's pane is that much shorter. */
 .txmeters-pane {
   display: grid;
   grid-template-columns: repeat(var(--txmeters-pane-cols, 3), minmax(0, 1fr));
-  grid-auto-rows: minmax(7em, 1fr);
+  grid-auto-rows: minmax(4.3em, 1fr);
   gap: 4px;
   height: 100%;
   min-width: 0;
@@ -861,22 +875,22 @@
    are not drawn there; the one menu button the FT screens already use at the small size stands in their
    place, labelled with the mode in use (`.tier-menu-folded` shows it: styles.css hides `.tier-menu-btn`
    above sm, and this flat rule wins that tie by coming later). The Auto / Tx 1st / Tx 2nd group is not
-   touched. At md and lg the now-bar rides in the bar as its LAST group (`.topbar-now`). It is its OWN
-   width and does NOT GROW: where it fits it stands on the bar's line, where
-   it does not it takes a second line of the bar (still never a line of its own under the bar, as
-   before). Not a grower, deliberately: the status lane grows into the bar's free room when a message
-   comes up, and a now-bar sharing that room would re-wrap its chips and change the bar's height with
-   every message (topbar-probe's invariant; its harness carries a now-bar for exactly this). Its floor
-   (18em, or the bar) only matters on a line of its own, where its chips wrap inside it. Its own frame goes (`.now-bar-inbar`): the bar is the frame. The TX cluster (`.op-controls`)
-   is never named here. */
+   touched. At md and lg the now-bar rides in the bar as its LAST group (`.topbar-now`), ALWAYS ON A
+   SECOND LINE OF THE BAR, the whole of it (still never a line of its own under the bar, as before).
+   It stood on the first line where its own content width fit there, so which line it took followed
+   every width on that line and its own chips: at 1920×1080 at 150 % OS scaling the TX/RX sign's "TX"
+   let it fit and "RX" did not, and every transmit moved the cockpit, Stop TX with it, 18.9 px; at
+   1920×1080 a feed pill coming up did the same (topbarnow-probe). Now the bar's height never depends
+   on what the first line or the now-bar holds. It never shares the first line's room with the status
+   lane, so a message cannot re-wrap it (topbar-probe). Its own frame goes (`.now-bar-inbar`): the bar
+   is the frame. The TX cluster (`.op-controls`) is never named here. */
 .tier-menu-folded {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
 }
 .topbar-now {
-  flex: 0 1 auto;
-  min-width: min(100%, 18em);
+  flex: 0 0 100%;
 }
 .now-bar-inbar {
   padding: 0;
@@ -939,6 +953,23 @@
   --chrome-bar-gap: max(var(--space-3), min(18px, (var(--vh-eff, 100vh) - 1100px) * 100));
   --chrome-head-gap: max(var(--space-2), min(var(--gap), (var(--vh-eff, 100vh) - 1100px) * 100));
   --chrome-extras-gap: max(var(--space-2), min(var(--space-3), (var(--vh-eff, 100vh) - 1100px) * 100));
+  /* The left rail's section list (styles.css `.mode-nav-top`, `.mode-btn`, `.mode-btn.sub`): the gap between
+     sections and each button's top and bottom padding. On a laptop the list holds more sections than the
+     rail's height, so the step buys back a section or two before the "N more" cue is needed (measured in
+     laptopfit-probe.mjs: at 1920×1080 ~5 more in view). Icons and labels keep their size. */
+  --chrome-rail-gap: max(2px, min(6px, (var(--vh-eff, 100vh) - 1100px) * 100));
+  --chrome-rail-btn-pad-y: max(3px, min(var(--space-2), (var(--vh-eff, 100vh) - 1100px) * 100));
+  --chrome-rail-sub-pad-y: max(3px, min(6px, (var(--vh-eff, 100vh) - 1100px) * 100));
+  /* THE LARGE TX METERS PANE'S LOW FLOOR (CockpitPaneFrame `lowFloor`, named by TxMeters `TxMetersPane` alone):
+     where a fill pane floors at the yielding 10em, this one floors lower, at its head and the body's padding
+     plus 35.5 / 59 of what 10em left its faces in 1.24.0, so on a screen that stood it on its floor the drawing
+     keeps 1.24.0's scale with its dial half 1.24.0's. It only lowers: min(the stock floor, this). */
+  --txmeters-pane-floor: min(7.6em, 100%);
+  /* …FT'S, 8.9em FROM AN EFFECTIVE HEIGHT OF 1100 px UP (the tier's step, 2026-11-12; OperateCockpit passes it, no
+     other cockpit names it): on a tall window FT's pane is its weight share of the column, and at 1920×1200 the QSO
+     strip's own line for the contact's words left it 114.5 px, a dial 44 % of 1.24.0's with the readout 1 px under
+     (txmeterspane-probe holds them to 48–55 % and no smaller). Under 1100 px it is the stock low floor. */
+  --txmeters-pane-floor-ft: max(var(--txmeters-pane-floor), min(8.9em, 100%, (var(--vh-eff, 100vh) - 1100px) * 100));
 }
 
 /* THE TOP BAR'S STATUS LANE (components/StatusLane), ALWAYS DRAWN, a direct child of the bar right after the
@@ -977,8 +1008,48 @@
 .status-lane-keep {
   min-width: calc(var(--chrome-bar-gap, 18px) + 13px + 2 * var(--space-2) + 2px);
 }
+
+/* THE TOP BAR'S OPERATOR CHIP (components/TopBar: "Set operator" while contest mode is on with nobody set,
+   "OP <call>" once someone is), a direct child of the bar right after the brand group, in front of the status lane:
+   on the line that holds the bar's free room, on every screen. A SMALL FLOOR TO THE BAR'S LINE BREAKER, not its
+   text: a zero basis and a 6.5em floor, then a grower ahead of the lane (1000 to the lane's 1) that stops at its own
+   text (`max-content`), so it takes the line's free room first and the lane what is left.
+   It sat in the Help group at its text width, and in French and Russian at the smallest screen (1366x768 at 175 %)
+   "Set operator" wrapped the Tx-cycle group onto a second line the moment contest mode came on: the bar grew a row
+   and FT's Stop TX moved down 31 / 33 px. Zero wide beside Help, it was cut to a sliver on the Logbook and Field
+   Day, whose Help line is full while the free room is on the line above (13 px, "S.", in English at the fit).
+   THE FLOOR: 6.5em counts toward the line, less than its texts did, so where the line is that full the bar's last
+   item moves down to a line that already exists (FT at the floor at 100 %: the mode button joins Help's line, the
+   bar is 9 px shorter, Stop TX stands where it stood) and the chip takes its place. 4em left the call cut in German
+   and Spanish there, where the line had 4em but not the call. On a one-line bar every language leaves more than
+   6.5em free (FT at the floor's fit: Russian, the least, about 7.5em), so the floor never adds a line there
+   (stopvisible, the operator-chip guard, every language). INSIDE IT, "OP" gives way before the call
+   (`.topbar-opchip-tag`, shrinking 1000 to 1), so the call is whole wherever its own width is free; then the words end in an ellipsis (`.topbar-opchip-text`). Its tooltip and
+   its accessible name carry the whole of it. Only box properties here; its colours are styles.css's `.op-chip`. */
+.topbar-opchip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3em;
+  flex: 1000 1 0;
+  min-width: 6.5em;
+  max-width: max-content;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.topbar-opchip-tag {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.topbar-opchip-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 /* THE TRANSMITTER ALARM CELL (TxAlarmBanner, `.ch-txalarm`; operator pick "One line inside the strip",
-   2026-11-07): one line IN THE TX STRIP'S ROW, beside the TX state (FT: the first cell of its second line, under Stop TX). It holds
+   2026-11-07): one line IN THE TX STRIP'S ROW, beside the TX state (FT: on its second line, after Log). It holds
    the station's transmitter alarm and every critical status-lane item, which the top bar's lane may cut.
    As the header's last row an alarm moved Stop TX 26 to 38 px; as a line of the strip, the scope above
    shrank and Stop TX moved up. So the cell is ALWAYS DRAWN, alarms or none, and to the strip's line
@@ -1013,10 +1084,12 @@
   overflow: hidden;
   font-size: var(--fs-label);
 }
-/* FT's cell (OperateQsoStrip, TxAlarmBanner `ownLine`): the first cell of the strip's second line, which its
-   QSO controls already fill, so the cell always stands on a line of its own there. There the floor is the
-   alarm's name with the count and the ✕, and ONE HEIGHT: an empty cell's own line was 0 px tall, so an
-   alarm grew the strip (FT, 1366x768); fixed, that line is the same height empty or full. */
+/* FT's cell (OperateQsoStrip, TxAlarmBanner `ownLine`): on the strip's second line after the next-over box, Free
+   text, Send and Log, in the room they leave (never before the box: an empty cell there took half the line's
+   room and moved the box 600 px right at 2560x1440, 1.24.0). Where that room is short it wraps with the line's
+   tail, onto a line under them. There the floor is the alarm's name with the count and the ✕, and ONE HEIGHT:
+   an empty cell's own line was 0 px tall, so an alarm grew the strip (FT, 1366x768); fixed, its line is the
+   same height empty or full. */
 .ch-txalarm-own {
   min-width: 13em;
   height: 1.6em;
@@ -1088,7 +1161,9 @@
 }
 /* THE CW AND PHONE HEADERS' ⋯ (components/HeaderOverflow), at md and lg: memories, the rotator, split
    and REC behind one button, so the header is one row. Its group stands OUT OF FLOW under the button,
-   right-aligned to it, over the scope: opening it moves no control in the header, the TX strip or the
+   on the side with room, rightward first (HeaderOverflow `placeOverflow` picks; `.ch-overflow-start`,
+   later in this sheet, is the rightward side and its one slide, `--ch-overflow-offset`, for a group
+   that fits on neither side), over the scope: opening it moves no control in the header, the TX strip or the
    dock, and covers none of them but the scope's top edge (the strip is below the scope). Opaque, and
    over the strip's sticky level (4) and the region's dividers (3). It wraps its controls rather than
    run past the window (`--vw-eff`, never a raw vw). Hidden while closed (`display: none`, so it is out
@@ -1117,6 +1192,13 @@
 }
 .ch-overflow-open {
   display: flex;
+}
+/* …opening rightward: its start on the button's, slid back inside the cockpit where neither side fits.
+   Right-aligned to the button (the base rule) it opened off the window's left edge whenever the header
+   wrapped and put ⋯ at the start of a line. */
+.ch-overflow-start {
+  left: var(--ch-overflow-offset, 0px);
+  right: auto;
 }
 /* …and the CW speed slider, half as long where the header folds (a placement input styles.css's
    `.cw-wpm input[type='range']` reads, falling back to its stock 160 px). Its thumb is the same
@@ -1481,14 +1563,14 @@
    the strip rule shared with PSK and JTTY, each falling back to its stock value, so those cockpits are
    untouched):
      --rtty-fill-floor   the two frames' floor (`--cockpit-fill-min`): the stock 10em wherever the cockpit
-                         has room for it, yielding with the cockpit's height to 6em where it has not. 30em is
+                         has room for it, yielding with the cockpit's height to 5em where it has not. 30em is
                          what everything else in the shell stands at once the strip is down to its floor
                          (header, TX strip, dock, dividers and gaps: 336 px, measured in Chrome at 1920×1080 /
                          150 %, plus the strip's 6em), so the frames share what is left; every window the
                          app fits by itself keeps 10em, so the text and the log strip split exactly as before.
      --rtty-strip-floor  the strip's floor, 6em: a header and a drawable canvas. Its divider still stops at
                          8em (WATERFALL_SPLIT_MIN); the strip goes lower only when the shell has no other room.
-   Where even the 6em floors do not fit, the shell's deficit valve scrolls, as it did in 1.21.0. No stop
+   Where even the 5em floors do not fit, the shell's deficit valve scrolls, as it did in 1.21.0. No stop
    control is in a frame or the strip: Stop TX, Tune and the latch are in the sticky TX strip, the Esc/Stop
    macro in the sticky dock. `scripts/browser-probe --desktop rttyfit` measures it.
      --cockpit-region-floor  SINCE THE REGION: the two frames' floors and the gap between them, as the pane
@@ -1498,7 +1580,12 @@
                          it, is a shell child. Inside the region the frames keep the region's own yielding
                          floor, and where the two do not fit its column scrolls (the second legal fate). */
 .rtty-cockpit {
-  --rtty-fill-floor: max(6em, min(10em, calc((100% - 30em) / 2)));
+  /* 5em, not 6em, since the now-bar took a line of the top bar (2026-11-13): at the floor screen (1366×768 at
+     175 %) 6em left a picture under check 9's 28 CSS px on CI's fonts (waterfalls-probe). With the strip's head one
+     line (its title gives way, styles.css), 5em gives the floor screen a 71 px strip with a 39 px picture and the
+     text and the log 162 CSS px between them; 6em would give the text and the log 18 px more (180) for an 11 px
+     smaller picture (28) and 28 px more scroll at 1366×768 / 125 % (99 against 71), so 5em stays. */
+  --rtty-fill-floor: max(5em, min(10em, calc((100% - 30em) / 2)));
   --rtty-strip-floor: 6em;
   --cockpit-region-floor: calc(2 * var(--rtty-fill-floor) + var(--space-3));
 }

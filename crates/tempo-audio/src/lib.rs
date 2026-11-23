@@ -42,6 +42,10 @@ pub mod backend;
 pub mod baud_ladder;
 #[cfg(all(target_os = "linux", any(feature = "device", test)))]
 pub mod pipewire_monitor;
+/// Record CAT traffic: the operator's self-ending trace of the frequency, mode, split, VFO, PTT
+/// and radio-setting commands Nexus asks a radio link to carry out, written into the diagnostic
+/// log. Off at every launch.
+pub mod cat_trace;
 // The audio a remote over carries each way and what feeds and plays it: tempo-codec's, below the
 // engine, so that the client core builds without this crate; named here as they always were.
 pub use tempo_codec::{

@@ -10,7 +10,9 @@ import { deviceKey } from './device-key'
 import { acceptStationKey, forgetStationKey, stationKeyView, type StationKeyView } from './station-key'
 import { browserLabel } from './browser-label'
 import { BetaNote } from './BetaNote'
+import { BillingCountryField, billingCountryName, initialBillingCountry, type BillingCountryChoice } from './BillingCountryField'
 import { AddStation, RemoteLanding } from './RemoteLanding'
+import { NoticeAddress } from './NoticeAddress'
 import { shortFingerprint } from './stream-protocol'
 import type { AccountSession } from './client'
 import '../remote-monitor/monitor.css'
@@ -61,9 +63,16 @@ export function RemoteApp() {
   const [opened, setOpened] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Subscribe's or Manage's refusal, said in the billing card under the button pressed (`act`'s `at`), not with `error`.
+  const [billingError, setBillingError] = useState<{ at: 'checkout' | 'portal'; code: string } | null>(null)
+  // Brought into view as it appears: in a short window the button pressed can be the last thing on screen.
+  const billingAlert = useRef<HTMLParagraphElement>(null)
+  useEffect(() => { if (billingError) billingAlert.current?.scrollIntoView?.({ block: 'nearest' }) }, [billingError])
   const [code, setCode] = useState('')
   // What has been typed into Delete account's confirmation box.
   const [deleteWord, setDeleteWord] = useState('')
+  // Subscribe's billing country: asked before Checkout, sent only once chosen or confirmed.
+  const [billingCountry, setBillingCountry] = useState<BillingCountryChoice>(() => initialBillingCountry())
   // Keyed by station id: two cards must not share one edit box, and opening one must not put the
   // other into edit mode. null means nobody is renaming.
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null)
@@ -142,14 +151,19 @@ export function RemoteApp() {
     return () => { active = false }
   }, [session, keyAccepts])
 
-  async function act(work: () => Promise<void>) {
+  // Where the refusal is said: beside the billing card's own buttons for Subscribe and Manage (the top of the page
+  // is out of view once the card is scrolled to, in a small window), at the top for everything else.
+  async function act(work: () => Promise<void>, at: 'page' | 'checkout' | 'portal' = 'page') {
     if (busy) return
-    setBusy(true); setError(null)
+    setBusy(true); setError(null); setBillingError(null)
     // Keep the service's own word for the refusal. Collapsing every failure to one boolean is
     // why an expired trial, a full station list and a stale pairing code all used to produce
     // the same sentence, none of which told the operator what to actually do next.
     try { await work() }
-    catch (cause) { setError(cause instanceof RemoteError ? cause.code : 'remoteUnavailable') }
+    catch (cause) {
+      const code = cause instanceof RemoteError ? cause.code : 'remoteUnavailable'
+      if (at === 'page') setError(code); else setBillingError({ at, code })
+    }
     finally { setBusy(false) }
   }
   async function refresh() { if (client) setSession(await client.post<AccountSession>('session')) }
@@ -239,8 +253,9 @@ export function RemoteApp() {
   const plan = trial?.plan
   const subscribed = plan?.kind === 'subscription' && !['canceled', 'incomplete_expired'].includes(plan.status ?? '')
   const trialLeft = trial?.state === 'active' && plan?.kind === 'trial' && session && !beta ? trial.expiresAt - session.serverNow : null
-  const goToBilling = (kind: 'checkout' | 'portal', body: { plan: 'monthly' | 'annual' } | Record<string, never> = {}) =>
-    void act(async () => { if (client) window.location.assign(await client.billingPage(kind, body)) })
+  const countryReady = billingCountry.code !== '' && billingCountry.confirmed
+  const goToBilling = (kind: 'checkout' | 'portal', body: { plan: 'monthly' | 'annual'; country: string } | Record<string, never> = {}) =>
+    void act(async () => { if (client) window.location.assign(await client.billingPage(kind, body)) }, kind)
   const daysLeft = trial && session
     ? Math.max(0, Math.ceil((trial.expiresAt - session.serverNow) / 86400000))
     : 0
@@ -291,15 +306,28 @@ export function RemoteApp() {
     // One mailbox, two sign-ins (a password once, Google once): the second account is refused a
     // trial the first one is already running.
     : code === 'trialActiveElsewhere' ? t('remote.trialActiveElsewhere')
+    // The paid launch's trial identity: a mail domain's trials this month are spent, or
+    // the station the trial would start for has no US licence the service could check.
+    : code === 'trialDomainLimit' ? t('remote.trialDomainLimit')
+    : code === 'callsignNotLicensed' || code === 'callsignInvalid' || code === 'updateRequired' ? t('remote.trialCallsignNeeded')
     // Rate limits on the browser's routes reset within a minute (account) or ten (claim, attach).
     : code === 'tryLater' ? t('remote.tryLater')
     // Set by the page, not the service: an open session whose next ticket was refused.
     : code === 'sessionEnded' ? (beta ? t('remote.sessionEndedBeta') : t('remote.sessionEnded'))
     : code === 'alreadySubscribed' ? t('remote.billing.alreadySubscribed')
     : code === 'noSubscription' ? t('remote.billing.noSubscription')
+    // The billing Worker's answer for a country Remote is not sold in yet (the EU and the UK).
+    : code === 'countryNotServed' ? t('remote.billing.countryNotServed', { country: billingCountryName(billingCountry.code) })
     : code === 'billingNotAvailable' ? t('remote.billing.notAvailable')
     : code === 'subscriptionNotCancelled' ? t('remote.account.cancelFailed')
+    // Moving the address the "device added" notice goes to (NoticeAddress).
+    : code === 'noticeCodeInvalid' || code === 'noticeChangeUnavailable' ? t('remote.notice.codeInvalid')
+    : code === 'noticeNotConfigured' ? t('remote.notice.notConfigured')
+    : code === 'noticeNotSent' ? t('remote.notice.notSent')
+    : code === 'noticeAddressUnbound' ? t('remote.notice.unbound')
     : t('remote.requestFailed')
+  const billingRefusal = (at: 'checkout' | 'portal') =>
+    billingError?.at === at ? <p ref={billingAlert} className="rm-warning" role="alert">{refusal(billingError.code)}</p> : null
   // A sign-up that worked but whose address is not confirmed yet. Auth0 keeps its session through
   // the deny, so "continue" is one plain login and "use a different account" has to sign out of it.
   const confirmEmail = ready && client?.signInRefusal === 'emailUnverified' && !session
@@ -371,10 +399,13 @@ export function RemoteApp() {
         {client?.billing && trial && trial.state !== 'disabled' && <section className="rm-card remote-section remote-billing">
           <h2>{t('remote.billing.title')}</h2>
           {!subscribed && <>
+            <BillingCountryField choice={billingCountry} disabled={busy}
+              onChange={choice => { setBillingCountry(choice); if (billingError?.code === 'countryNotServed') setBillingError(null) }} />
             <div className="remote-actions">
-              <button className="remote-button remote-button--primary" disabled={busy} onClick={() => goToBilling('checkout', { plan: 'monthly' })}>{t('remote.billing.subscribeMonthly')}</button>
-              <button className="remote-button remote-button--primary" disabled={busy} onClick={() => goToBilling('checkout', { plan: 'annual' })}>{t('remote.billing.subscribeYearly')}</button>
+              <button className="remote-button remote-button--primary" disabled={busy || !countryReady} onClick={() => goToBilling('checkout', { plan: 'monthly', country: billingCountry.code })}>{t('remote.billing.subscribeMonthly')}</button>
+              <button className="remote-button remote-button--primary" disabled={busy || !countryReady} onClick={() => goToBilling('checkout', { plan: 'annual', country: billingCountry.code })}>{t('remote.billing.subscribeYearly')}</button>
             </div>
+            {billingRefusal('checkout')}
             <p>{t('remote.billing.renewalTerms')}</p>
             {trialLeft !== null && <p>{trialLeft >= TRIAL_KEPT_MS ? t('remote.billing.trialKept') : t('remote.billing.chargedNow')}</p>}
           </>}
@@ -383,6 +414,7 @@ export function RemoteApp() {
             <div className="remote-actions">
               <button className="remote-button" disabled={busy} onClick={() => goToBilling('portal')}>{t('remote.billing.manage')}</button>
             </div>
+            {billingRefusal('portal')}
           </>}
         </section>}
         {(trial?.state === 'ended' || trial?.state === 'disabled') &&
@@ -509,6 +541,8 @@ export function RemoteApp() {
           <div className="remote-actions">
             <button className="remote-button" disabled={busy} onClick={downloadCopy}>{t('remote.account.export')}</button>
           </div>
+          {/* Only a station's owner gets "device added" notices (the session lists the account's own stations). */}
+          {session.stations.length > 0 && <NoticeAddress client={client} busy={busy} act={act} />}
           {/* The confirmation is typed into the page, never a browser dialog. A live subscription ends with
               the account, at once and with no refund of the unused part: said before the press. */}
           <details><summary>{t('remote.account.delete')}</summary>

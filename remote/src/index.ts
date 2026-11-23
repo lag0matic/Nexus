@@ -1,13 +1,14 @@
 // Same-origin browser API, the native client's API, and outbound station admission. No radio command router.
 import { account, access, body, bodyBytes, browserOrigin, caller, caller as callerKey, CHALLENGE_MS, cookie, device, deviceAddedNotice, deviceCookie, deviceKeys, deviceNonce, digest,
   deviceKinds, fieldsOf, id, keepApprovals, label, lifetime, mailbox, mailboxHash, memberRole, native, nativeAccount, nativeDevice, nativeKind, proof, publicKey, rate, readEntitlement, Refusal, requireAdmin,
-  lanEntitlement, requireMayPair, requireTrial, requireUnspentIdentity, requireValue, secret, signedBy, station, stationNonce, TRIAL_MS, UNTIL_REMOVED, untilRemoved, uuid, verifyProof } from './authority'
+  lanEntitlement, requireMayPair, sendMail, takeNoticeChange, captureNoticeAddress, requireTrial, requireUnspentIdentity, requireValue, secret, signedBy, station, stationNonce, TRIAL_MS, UNTIL_REMOVED, untilRemoved, uuid, verifyProof } from './authority'
 import type { AccountEntitlement, DeviceRow, RemoteEnv, Role, StationRow } from './authority'
 import { observerDeadline } from '../../ui/src/remote-monitor/relay'
-import { baseCall, hmac, markerInserts, requireUnspentMarkers, SPENT_MARKER, spentBindings, trialClaim, trialInput, trialProof } from './trial-identity'
+import { baseCall, domainGuard, hmac, markerInserts, requireUnspentDomain, requireUnspentMarkers, SPENT_MARKER, spentBindings, trialClaim, trialInput, trialProof } from './trial-identity'
 import type { TrialInput } from './trial-identity'
 import type { Identity } from '../../ui/src/remote-monitor/relay'
 import { advertisedOperationVersion } from '../../ui/src/remote-web/operation-version'
+import { isBillingCountry } from '../../ui/src/remote-web/billing-country'
 export { StationRoom } from './room'
 
 /** How long a station's connection is admitted before it has to connect again. A stream is a lane of
@@ -35,14 +36,46 @@ const ENROLMENTS_PER_DAY = 5
 const INVITES_PER_DAY = 20
 /** The people a station may have invited at once. */
 const INVITES_PER_STATION = 20
-/** Checkouts and portal pages an account may open a minute: each one is a call to the payment provider. */
+/** Checkouts and portal pages an account may open a minute: each one is a call to the payment provider.
+ *  And a day, so one account cannot keep the provider busy at ten a minute around the clock: an operator
+ *  subscribing, changing plan or fetching an invoice opens a handful. */
 const BILLING_PER_MINUTE = 10
+const BILLING_PER_DAY = 40
+/** `health` reads a caller may make a minute (an IPv4 address or IPv6 /64), and an IPv6 /48 may. An
+ *  uptime monitor reads once a minute from each of its regions, each region its own address. */
+const HEALTH_PER_MINUTE = 6
+const HEALTH_NETWORK_PER_MINUTE = 30
+/** Each of `health`'s probes answers within this, or counts as down: a monitor waits for none of them. */
+const HEALTH_DEADLINE_MS = 2000
+/** The room `health` reaches. Never a station's: a station's room is named by its id, always a UUID. */
+const HEALTH_ROOM = 'health'
+/** THE STREAM'S RELAY, bounded. A credential lasts an hour at most, and
+ *  never past the entitlement. The station's account pays for every mint at its stations, a guest's
+ *  too, so it is the account that is counted: six an hour for its own devices, whichever of them and
+ *  its stations asks, and a separate three an hour for all the guests it has invited, together. So
+ *  the account's cost stays bounded (nine an hour at most, whoever asks), and no guest can use up
+ *  the owner's six. */
+const RELAY_TTL_MS = 3600000
+const RELAY_PER_HOUR = 6
+const GUEST_RELAY_PER_HOUR = 3
+const HOUR_MS = 3600000
+/** THE NOTICE ADDRESS, CHANGED (account/notice/*). A code to a new address lasts half an hour and takes
+ *  five tries; an account is sent four codes a day; a proven address takes over after two days. */
+const NOTICE_CODE_MS = 1800000
+const NOTICE_CODE_TRIES = 5
+const NOTICE_CODES_PER_DAY = 4
+const NOTICE_WAIT_MS = 2 * DAY_MS
+/** A notice address: plain mailbox characters, and a domain of plain labels. */
+const NOTICE_ADDRESS = /^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/
+/** An address as a warning mail writes it, `op[at]example[.]com`, so no mail program turns the address a
+ *  stranger may have typed into a link or a mailto in a security mail. */
+const defanged = (address: string) => address.replace('@', '[at]').replace(/\./g, '[.]')
 /** Account deletions and copies an account may ask for in ten minutes. */
 const ACCOUNT_DATA_PER_TEN_MINUTES = 5
 /** A subscription in these states has ended and can charge nothing more; any other can. */
 const SUBSCRIPTION_ENDED = ['canceled', 'incomplete_expired']
 /** The billing Worker's refusals the page can name. Anything else it answers is `serviceUnavailable`. */
-const BILLING_REFUSALS = new Set(['invalidRequest', 'accountNotFound', 'accessDenied', 'alreadySubscribed', 'noSubscription', 'serviceUnavailable'])
+const BILLING_REFUSALS = new Set(['invalidRequest', 'accountNotFound', 'accessDenied', 'alreadySubscribed', 'noSubscription', 'countryNotServed', 'serviceUnavailable'])
 
 function json(value: unknown, status = 200, headers?: HeadersInit): Response {
   const result = new Response(JSON.stringify(value), { status, headers })
@@ -75,6 +108,43 @@ async function sync(env: RemoteEnv, row: StationRow, now: number): Promise<void>
   requireValue(response.ok, 'serviceUnavailable', 503)
 }
 
+// THE DEEP HEALTH ROUTE, for an uptime monitor: GET /api/remote/health, with no sign-in. It proves three
+// things and says nothing else: the database answers (`database`), a room can be reached (`room`), and the
+// billing Worker is bound (`billing`). Each is a fixed word, `ok` or what is wrong; 200 when all three are
+// ok, 503 otherwise. No count, id, version, revision or timing: it tells a stranger nothing `config` does not.
+//
+// The database probe IS the caller's rate counter, an UPSERT that has to read and write its row, so a
+// database that answers reads but refuses writes is down here too. A caller over its limit is refused
+// `tryLater` (429), never given a reading. While the database is down the counter cannot count, so the
+// limit cannot hold either; what is left is the room probe, which touches no station and stores nothing,
+// and a flood then is a job for an edge rule. The room is one of its own (`HEALTH_ROOM`) and answers
+// before it reads any admission; reaching it starts the room class and reads its storage, as a station's
+// room does when it wakes. Billing is presence only: calling it would reach the payment provider each time.
+type Probe = 'ok' | 'down'
+async function health(request: Request, env: RemoteEnv, now: number): Promise<Response> {
+  const { caller: from, network } = caller(request.headers.get('cf-connecting-ip'))
+  let database: Probe = 'ok'
+  try {
+    await within(rate(env, `health:${from}`, now, HEALTH_PER_MINUTE))
+    if (network) await within(rate(env, `health-network:${network}`, now, HEALTH_NETWORK_PER_MINUTE))
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+    database = 'down'
+  }
+  const reached: Probe = await within(env.STATIONS.get(env.STATIONS.idFromName(HEALTH_ROOM)).fetch('https://station.internal/health'))
+    .then(response => response.status === 204 ? 'ok' : 'down', () => 'down')
+  const billing = env.BILLING !== undefined ? 'ok' : 'absent'
+  const ok = database === 'ok' && reached === 'ok' && billing === 'ok'
+  return json({ status: ok ? 'ok' : 'degraded', database, room: reached, billing }, ok ? 200 : 503)
+}
+/** `work`'s answer, or a rejection once `HEALTH_DEADLINE_MS` has passed without one. */
+async function within<T>(work: Promise<T>): Promise<T> {
+  let timer = 0
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('deadline')), HEALTH_DEADLINE_MS) })])
+  } finally { clearTimeout(timer) }
+}
+
 async function api(request: Request, env: RemoteEnv): Promise<Response> {
   const url = new URL(request.url), now = Date.now()
   requireValue(url.origin === env.PUBLIC_REMOTE_ORIGIN && !url.search, 'originDenied')
@@ -101,6 +171,7 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
     // otherwise, and an older service never says so.
     billing: env.BILLING !== undefined,
   })
+  if (request.method === 'GET' && path === 'health') return health(request, env, now)
   const match = /^stations\/([0-9a-f-]{36})\/(.+)$/.exec(path)
   // The native client's routes (Nexus on another computer), on its own token and its device key's
   // signature, with no Origin and no cookie. No other route takes that caller, and it takes no other.
@@ -194,6 +265,9 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
       env.DB.prepare('DELETE FROM tickets WHERE expires_at<=?').bind(now),
       env.DB.prepare('DELETE FROM rate_limits WHERE expires_at<=?').bind(now),
       env.DB.prepare('DELETE FROM challenges WHERE expires_at<=?').bind(now),
+      // A notice-address change never confirmed, its code run out: it holds an address someone typed,
+      // and is otherwise reaped only when its own account reads its notice address again.
+      env.DB.prepare('DELETE FROM notice_changes WHERE verified_at IS NULL AND expires_at<=?').bind(now),
     ])
     await rate(env, 'enroll-global', now, 1000, 600000)
     const input = await body(request, ['name']), stationId = uuid(), credential = secret(), code = secret().slice(0, 16)
@@ -242,6 +316,8 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
     const starts = before.state === 'none'
     const claim = starts ? await trialClaim(env, input, pending.account_id, now) : null
     if (claim) await requireUnspentMarkers(env, pending.account_id, claim)
+    if (starts) await requireUnspentDomain(env, pending.account_id, now)
+    const domain = domainGuard(env, pending.account_id, now)
     const credentialHash = await digest(proof(input.credential))
     // Approval at the shack is the moment the trial starts, so the clock is written in the same
     // batch as the station. Station insert first on purpose: a trial with no station is
@@ -287,9 +363,10 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
           WHERE self.id=? AND t.account_id<>self.id
           AND (a.mailbox_hash=self.mailbox_hash OR a.email_hash IN (self.email_hash, self.mailbox_hash)))
         ${claim ? `AND NOT EXISTS(SELECT 1 FROM trial_markers m WHERE ${SPENT_MARKER})` : ''}
+        ${domain.sql}
         ON CONFLICT(account_id) DO NOTHING`)
         .bind(pending.account_id, now + TRIAL_MS, now, stationId, credentialHash, pending.account_id,
-          ...(claim ? spentBindings(pending.account_id, claim) : [])),
+          ...(claim ? spentBindings(pending.account_id, claim) : []), ...domain.bindings),
       // What the trial spent, only if it was this approval that started it.
       ...(claim ? markerInserts(env, pending.account_id, claim, now) : [])] : []),
     ])
@@ -307,6 +384,7 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
     if (started.state !== 'active') {
       await requireUnspentIdentity(env, pending.account_id, now)
       if (claim) await requireUnspentMarkers(env, pending.account_id, claim)
+      if (starts) await requireUnspentDomain(env, pending.account_id, now)
     }
     requireValue(started.state === 'active', 'serviceUnavailable', 503)
     // The approved pairing browser, so the shack can give it station control and logging without
@@ -410,8 +488,8 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
   // into relay socket state, and the provider subject has no business travelling with it.
   // `verified` is destructured off for the same reason `subject` is: `identity` is spread into
   // the browser identity and on into relay socket state, and how this account was identified is
-  // not something the wire needs to carry. `email` likewise — it is kept nowhere (only its hashes
-  // are), and is read here only transiently to notify the owner when a device is added by sign-in.
+  // not something the wire needs to carry. `email` likewise. It is read here only for the owner-device
+  // notice, which goes to the account's own address (authority.ts `noticeAddress`), never to this one.
   const { subject, verified, email, ...identity } = await account(request, env, now)
   await rate(env, `account:${identity.accountId}`, now, 120)
   const entitlement = await readEntitlement(env, identity.accountId, now)
@@ -496,11 +574,14 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
   // check. Only the signed-in account's id goes over. Until the billing Worker is bound these say so.
   if (path === 'billing/checkout' || path === 'billing/portal') {
     requireValue(env.BILLING, 'billingNotAvailable', 503)
-    const checkout = path === 'billing/checkout', input = await body(request, checkout ? ['plan'] : [])
-    requireValue(!checkout || input.plan === 'monthly' || input.plan === 'annual', 'invalidRequest', 400)
+    // Subscribe carries the billing country the page asked for: a country is checked here, and
+    // whether Remote is sold there is the billing Worker's answer (`countryNotServed`), before Checkout opens.
+    const checkout = path === 'billing/checkout', input = await body(request, checkout ? ['plan', 'country'] : [])
+    requireValue(!checkout || ((input.plan === 'monthly' || input.plan === 'annual') && isBillingCountry(input.country)), 'invalidRequest', 400)
     await rate(env, `billing:${identity.accountId}`, now, BILLING_PER_MINUTE)
+    await rate(env, `billing-day:${identity.accountId}`, now, BILLING_PER_DAY, DAY_MS)
     return checkout
-      ? billingAnswer(await env.BILLING.checkout(identity.accountId, input.plan as 'monthly' | 'annual'), 'https://checkout.stripe.com/')
+      ? billingAnswer(await env.BILLING.checkout(identity.accountId, input.plan as 'monthly' | 'annual', input.country as string), 'https://checkout.stripe.com/')
       : billingAnswer(await env.BILLING.portal(identity.accountId), 'https://billing.stripe.com/')
   }
   // THE ACCOUNT ITSELF: a copy of what the service holds about it, and deleting it. Above the entitlement,
@@ -516,6 +597,98 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
     const headers = new Headers()
     for (const stationId of left) headers.append('set-cookie', cookie(stationId, '', 0))
     return json({ ok: true }, 200, headers)
+  }
+  // THE ADDRESS THE "DEVICE ADDED" NOTICE GOES TO, moved by the owner. That notice is what lets a new
+  // device's transmit hold lift, so the owner's sign-in alone must not move it: a
+  // code mailed to the new address has to come back first, and then the old address keeps getting the
+  // notices for two days (`NOTICE_WAIT_MS`), is told of the change, and the owner can cancel it. Taking
+  // the new address over sends nothing and marks nothing sent: every device held stays held. Above the
+  // entitlement, as the account's other housekeeping is. Without the mail provider nothing can be proven.
+  //
+  // A FIRST ADDRESS. An account that has had no notice still has an address its notices go to: the one it
+  // was made with, captured from the owner's own sign-in at its first notice (authority.ts `noticeAddress`).
+  // So a change from it captures that address first, from this sign-in, exactly as a notice would, and is
+  // then an ordinary change: that address is warned and keeps the notices through the wait. A sign-in that
+  // does not carry that address (changed at the identity provider: what a hijacked sign-in looks like, and
+  // what an owner whose mailbox moved looks like too) can set no first address, `noticeAddressUnbound`:
+  // the service cannot tell the two apart, and holding every new device until it is approved at the shack
+  // is today's answer for both. Delivery of the warning is never a precondition: a mail outage blocks no
+  // owner, and the wait runs the same.
+  //
+  // A change replaces only the address it was confirmed against (`warned_address`, authority.ts
+  // `takeNoticeChange`): if the notice address moves by any other way during the wait, the change is dropped.
+  //   account/notice          { address, pending: { address, verified, effectiveAt } | null }
+  //   account/notice/change   { address }  a code mailed to it
+  //   account/notice/confirm  { code }     the wait starts, the old address is told
+  //   account/notice/cancel   {}           the pending change, gone
+  if (path === 'account/notice' || path.startsWith('account/notice/')) {
+    const verb = path.slice('account/notice'.length)
+    const input = await body(request, verb === '/change' ? ['address'] : verb === '/confirm' ? ['code'] : [])
+    const self = identity.accountId
+    if (verb === '') {
+      await takeNoticeChange(env, self, now)
+      const current = await env.DB.prepare('SELECT notice_address FROM accounts WHERE id=?').bind(self).first<{ notice_address: string | null }>()
+      const pending = await env.DB.prepare('SELECT address, verified_at, effective_at FROM notice_changes WHERE account_id=? AND (verified_at IS NOT NULL OR expires_at>?)')
+        .bind(self, now).first<{ address: string; verified_at: number | null; effective_at: number | null }>()
+      return json({ address: current?.notice_address ?? null,
+        pending: pending && { address: pending.address, verified: pending.verified_at !== null, effectiveAt: pending.effective_at } })
+    }
+    if (verb === '/cancel') {
+      await env.DB.prepare('DELETE FROM notice_changes WHERE account_id=?').bind(self).run()
+      return json({ ok: true })
+    }
+    if (verb === '/change') {
+      const address = typeof input.address === 'string' ? input.address.trim().toLowerCase() : ''
+      // Plain mailbox characters only: no display name, quotes, angle brackets or anything a mail program
+      // could read as more than an address.
+      requireValue(address.length <= 320 && NOTICE_ADDRESS.test(address), 'invalidRequest', 400)
+      requireValue(env.OWNER_NOTICE_API_KEY && env.OWNER_NOTICE_FROM, 'noticeNotConfigured', 503)
+      // Only a station's owner gets these notices, so only an account that owns one may have a code mailed:
+      // otherwise any new account could use the service's sender to mail anyone.
+      requireValue(await env.DB.prepare('SELECT 1 FROM stations WHERE account_id=? AND enabled=1 LIMIT 1').bind(self).first(), 'stationUnavailable', 404)
+      await takeNoticeChange(env, self, now)
+      requireValue(await captureNoticeAddress(env, self, email), 'noticeAddressUnbound')
+      await rate(env, `notice-change:${self}`, now, NOTICE_CODES_PER_DAY, DAY_MS)
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 100000000).padStart(8, '0')
+      await env.DB.prepare(`INSERT INTO notice_changes(account_id,address,code_hash,expires_at,tries,created_at) VALUES(?,?,?,?,0,?)
+        ON CONFLICT(account_id) DO UPDATE SET address=excluded.address, code_hash=excluded.code_hash, expires_at=excluded.expires_at,
+          tries=0, verified_at=NULL, effective_at=NULL, created_at=excluded.created_at`)
+        .bind(self, address, await digest(`notice-code:${self}:${code}`), now + NOTICE_CODE_MS, now).run()
+      const sent = await sendMail(env, address, 'Your Nexus Remote notice code',
+        `Your code to receive Nexus Remote device notices at this address: ${code}\n\n` +
+        `Type it on the Remote page within 30 minutes. If you did not ask for this, ignore this mail.`)
+      if (!sent) {
+        await env.DB.prepare('DELETE FROM notice_changes WHERE account_id=? AND verified_at IS NULL').bind(self).run()
+        throw new Refusal('noticeNotSent', 503)
+      }
+      return json({ ok: true, expiresAt: now + NOTICE_CODE_MS })
+    }
+    if (verb === '/confirm') {
+      requireValue(typeof input.code === 'string' && /^\d{8}$/.test(input.code), 'noticeCodeInvalid')
+      const pending = await env.DB.prepare('SELECT address, code_hash FROM notice_changes WHERE account_id=? AND verified_at IS NULL AND expires_at>? AND tries<?')
+        .bind(self, now, NOTICE_CODE_TRIES).first<{ address: string; code_hash: string }>()
+      requireValue(pending, 'noticeChangeUnavailable', 404)
+      if (await digest(`notice-code:${self}:${input.code}`) !== pending.code_hash) {
+        // Each wrong code is a try; the last one ends the change, so it is asked for again from the start.
+        await env.DB.batch([
+          env.DB.prepare('UPDATE notice_changes SET tries=tries+1 WHERE account_id=? AND verified_at IS NULL').bind(self),
+          env.DB.prepare('DELETE FROM notice_changes WHERE account_id=? AND verified_at IS NULL AND tries>=?').bind(self, NOTICE_CODE_TRIES),
+        ])
+        throw new Refusal('noticeCodeInvalid')
+      }
+      const effectiveAt = now + NOTICE_WAIT_MS
+      // The address the change replaces is the one notices go to now, and the one told of it.
+      const old = await env.DB.prepare('SELECT notice_address FROM accounts WHERE id=?').bind(self).first<{ notice_address: string | null }>()
+      await env.DB.prepare('UPDATE notice_changes SET verified_at=?, effective_at=?, warned_address=? WHERE account_id=? AND verified_at IS NULL')
+        .bind(now, effectiveAt, old?.notice_address ?? null, self).run()
+      // The address that gets the notices now is told, so an owner whose sign-in is someone else's
+      // hears of it with two days to cancel. Its delivery decides nothing: the wait is the same either way.
+      if (old?.notice_address) await sendMail(env, old.notice_address, 'Your Nexus Remote notice address is changing',
+        `Notices of devices added to your Nexus Remote account will go to ${defanged(pending.address)} from ${new Date(effectiveAt).toISOString()}.\n\n` +
+        `If this was not you, sign in at ${env.PUBLIC_REMOTE_ORIGIN}/remote/ now, cancel the change, and remove any device you do not know.`)
+      return json({ ok: true, effectiveAt })
+    }
+    throw new Refusal('notFound', 404)
   }
   // THE ACCOUNT'S DEVICES, on the page: every device of every station the account owns, and its own
   // devices at stations it was invited to, each removable here. Above the entitlement, as `revoke` is:
@@ -662,7 +835,7 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
         // owner's, so it sends nothing and the device stays held. A no-op too without the provider
         // secret. Once: this branch runs only on the waiting→approved transition.
         await deviceAddedNotice(env, { accountId: identity.accountId, stationId: row.id, deviceId: current.id,
-          toEmail: role === 'owner' ? email : null, stationName: row.name, deviceName: name, kind: 'browser' }, now)
+          ownerSignIn: role === 'owner' ? email : null, stationName: row.name, deviceName: name, kind: 'browser' }, now)
         return json({ deviceId: current.id, approved: true })
       }
       return json({ deviceId: current.id, approved: current.approved === 1 })
@@ -680,22 +853,21 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
       // to the owner's own address, which we have only when the caller is the owner (a guest's
       // sign-in sends nothing, the device stays held); a no-op too without the provider secret.
       await deviceAddedNotice(env, { accountId: identity.accountId, stationId: row.id, deviceId,
-        toEmail: role === 'owner' ? email : null, stationName: row.name, deviceName: name, kind: 'browser' }, now)
+        ownerSignIn: role === 'owner' ? email : null, stationName: row.name, deviceName: name, kind: 'browser' }, now)
     }
     return json({ deviceId, approved: approveAs !== null }, 200, { 'set-cookie': cookie(row.id, credential) })
   }
   // What the station's use runs on: the owner's own entitlement, which a guest uses too
   // (`GUESTS_ON_OWNER_PLAN`). Its first internet use starts the trial (`TRIAL_STARTS_AT_BINDING`).
   let plan = role === 'owner' ? entitlement : await readEntitlement(env, row.account_id, now)
+  // Only the owner's own use starts the owner's one trial (security review 2026-11-12, M2): a guest on
+  // the owner's plan is refused `trialRequired` until the owner has started it. Each caller below runs
+  // this only once the device is known approved, so nothing is started for one that is not.
   const internet = async (starts: boolean) => {
-    if (starts) plan = await firstUse(env, row, plan, now)
+    if (starts && role === 'owner') plan = await firstUse(env, row, plan, now)
     requireTrial(plan, now)
     if (role !== 'owner' && !GUESTS_ON_OWNER_PLAN) requireTrial(entitlement, now)
   }
-  // Free on the shack's own network (authority.ts lanEntitlement): an account whose internet use has
-  // ended may still take a LAN-only ticket for a browser already approved, and renew it. The relay
-  // route and every other verb still need internet use.
-  if (!(plan.access === 'lan' && (verb === 'ticket' || verb === 'renew'))) await internet(verb === 'turn')
   if (verb === 'ticket' || verb === 'renew' || verb === 'turn') {
     const input = await body(request, verb === 'renew' ? ['sessionId'] : [], verb === 'turn' ? [] : ['scope'])
     // `scope: 'lan'` asks for a LAN-only session: its stream is held to the shack's own network, and an
@@ -704,19 +876,23 @@ async function api(request: Request, env: RemoteEnv): Promise<Response> {
     // the session was admitted with.
     requireValue(!('scope' in input) || input.scope === 'lan', 'invalidRequest', 400)
     const lan = input.scope === 'lan'
-    if (!lan) await internet(verb === 'ticket')
     const current = await device(request, env, row.id, identity.accountId, now)
     requireValue(current?.approved === 1, 'deviceNotApproved')
+    // Free on the shack's own network (authority.ts lanEntitlement): an account whose internet use has
+    // ended may still take a LAN-only ticket for a browser already approved, and renew it. The relay
+    // route and an internet session need internet use, and the first of them starts the trial.
+    if (!(lan && plan.access === 'lan')) await internet(verb !== 'renew')
     const browser = { ...identity, accountId: row.account_id, deviceId: current.id, deviceGeneration: current.generation,
       expiresAt: Math.min(identity.expiresAt, current.expires_at) }
     const policy = await access(env, row, now)
     observerDeadline(policy, browser, lan ? lanEntitlement(plan, now) : plan, now)
     // The stream's relay, for exactly the browser a ticket is for, past exactly the same checks.
     // It renews no approval: a page asks for a relay as a stream starts, and that is not use. The
-    // credential lasts the longest session, and never past the entitlement that a stream needs.
+    // credential lasts an hour, never past the entitlement that a stream needs, and the account is
+    // minted six an hour at most for its own devices, and three for its guests' (`relay`).
     if (verb === 'turn') {
       await rate(env, `turn:${row.id}:${current.id}`, now, 12)
-      return json({ iceServers: await relayServers(env, Math.min(STATION_ADMISSION_MS, plan.expiresAt - now)) })
+      return json({ iceServers: await relay(env, row.account_id, plan, now, role !== 'owner') })
     }
     if (verb === 'renew') {
       const response = await room(env, row.id, 'renew', { access: policy,
@@ -762,12 +938,21 @@ async function accountCopy(env: RemoteEnv, accountId: string, now: number): Prom
     d.expires_at AS expiresAt, d.revoked_at AS revokedAt, d.account_id=? AS yours
     FROM devices d JOIN stations s ON s.id=d.station_id WHERE d.account_id=? OR s.account_id=? ORDER BY d.station_id, d.id`, accountId, accountId, accountId)
   const truth = (row: Record<string, unknown>, ...keys: string[]) => ({ ...row, ...Object.fromEntries(keys.map(key => [key, row[key] === 1])) })
+  // A change taken over or run out is settled first, so the copy holds no address that is no longer kept.
+  await takeNoticeChange(env, accountId, now)
+  const notice = await env.DB.prepare('SELECT notice_address FROM accounts WHERE id=?').bind(accountId).first<{ notice_address: string | null }>()
   return {
     exportedAt: now, accountId,
+    // Where a "device added" notice goes, once the account has had one, and a change of it under way.
+    noticeAddress: notice?.notice_address ?? null,
+    noticeChange: await env.DB.prepare(`SELECT address, verified_at IS NOT NULL AS verified, effective_at AS effectiveAt, created_at AS createdAt
+      FROM notice_changes WHERE account_id=?`).bind(accountId).first(),
     trial: trial && truth(trial, 'enabled'),
     subscription: subscription && truth(subscription, 'cancelAtPeriodEnd'),
     checkouts: await all('SELECT id, created_at AS createdAt FROM checkout_sessions WHERE account_id=? ORDER BY created_at', accountId),
     refusedPaymentEvents: await all('SELECT event_id AS eventId, type, reason, at FROM billing_refusals WHERE account_id=? ORDER BY at', accountId),
+    // The stream's relay, a month at a time: credentials minted and the seconds they were minted for.
+    relayUsage: await all('SELECT month, mints, granted_seconds AS grantedSeconds FROM relay_usage WHERE account_id=? ORDER BY month', accountId),
     markers: (await all(`SELECT kind, proven=1 AS proven, method, created_at AS createdAt, first_refund_at AS firstRefundAt
       FROM trial_markers WHERE account_id=? ORDER BY kind, created_at`, accountId)).map(row => truth(row, 'proven')),
     stations: stations.map(row => truth(row, 'enabled')),
@@ -822,6 +1007,8 @@ async function deleteAccount(env: RemoteEnv, accountId: string, now: number): Pr
     env.DB.prepare(`DELETE FROM tickets WHERE account_id=? OR station_id IN (${mine}) OR device_id IN (SELECT id FROM devices WHERE account_id=?)`)
       .bind(accountId, accountId, accountId),
     env.DB.prepare('DELETE FROM challenges WHERE account_id=?').bind(accountId),
+    env.DB.prepare('DELETE FROM relay_usage WHERE account_id=?').bind(accountId),
+    env.DB.prepare('DELETE FROM notice_changes WHERE account_id=?').bind(accountId),
     env.DB.prepare(`DELETE FROM notices WHERE account_id=? OR station_id IN (${mine})`).bind(accountId, accountId),
     env.DB.prepare(`DELETE FROM invites WHERE station_id IN (${mine})`).bind(accountId),
     env.DB.prepare(`DELETE FROM devices WHERE account_id=? OR station_id IN (${mine})`).bind(accountId, accountId),
@@ -895,7 +1082,12 @@ async function firstUse(env: RemoteEnv, row: StationRow, plan: AccountEntitlemen
   await requireMayPair(env, plan, now)
   const kept = await env.DB.prepare('SELECT trial_claim FROM stations WHERE id=?').bind(row.id).first<{ trial_claim: string | null }>()
   const claim = kept?.trial_claim ? await trialProof(env, JSON.parse(kept.trial_claim) as TrialInput, row.account_id, now) : null
+  // Required, a trial is never started on the mailbox alone: a station whose sign-in kept no claim (a
+  // Nexus that sent no callsign) is told to update, as `enroll/approve` tells one.
+  requireValue(claim || env.TRIAL_IDENTITY_REQUIRED !== '1', 'updateRequired')
   if (claim) await requireUnspentMarkers(env, row.account_id, claim)
+  await requireUnspentDomain(env, row.account_id, now)
+  const domain = domainGuard(env, row.account_id, now)
   // The sibling test is the one `enroll/approve` writes in its own trial INSERT, word for word.
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO trials(account_id, enabled, expires_at, started_at, source)
@@ -903,14 +1095,16 @@ async function firstUse(env: RemoteEnv, row: StationRow, plan: AccountEntitlemen
         WHERE self.id=? AND t.account_id<>self.id
         AND (a.mailbox_hash=self.mailbox_hash OR a.email_hash IN (self.email_hash, self.mailbox_hash)))
       ${claim ? `AND NOT EXISTS(SELECT 1 FROM trial_markers m WHERE ${SPENT_MARKER})` : ''}
+      ${domain.sql}
       ON CONFLICT(account_id) DO NOTHING`)
-      .bind(row.account_id, now + TRIAL_MS, now, row.account_id, ...(claim ? spentBindings(row.account_id, claim) : [])),
+      .bind(row.account_id, now + TRIAL_MS, now, row.account_id, ...(claim ? spentBindings(row.account_id, claim) : []), ...domain.bindings),
     ...(claim ? markerInserts(env, row.account_id, claim, now) : []),
   ])
   const started = await readEntitlement(env, row.account_id, now)
   if (started.state !== 'active') {
     await requireUnspentIdentity(env, row.account_id, now)
     if (claim) await requireUnspentMarkers(env, row.account_id, claim)
+    await requireUnspentDomain(env, row.account_id, now)
   }
   requireValue(started.state === 'active', 'serviceUnavailable', 503)
   return started
@@ -1015,8 +1209,11 @@ async function client(request: Request, env: RemoteEnv, path: string, match: Reg
   const role = row.enabled === 1 ? await memberRole(env, row, caller.accountId) : null
   requireValue(role, 'stationUnavailable', 404)
   let plan = role === 'owner' ? entitlement : await readEntitlement(env, row.account_id, now)
+  // Only the owner's own use starts the owner's one trial (security review 2026-11-12, M2): a guest on
+  // the owner's plan is refused `trialRequired` until the owner has started it. Each caller below runs
+  // this only once the device is known approved, so nothing is started for one that is not.
   const internet = async (starts: boolean) => {
-    if (starts) plan = await firstUse(env, row, plan, now)
+    if (starts && role === 'owner') plan = await firstUse(env, row, plan, now)
     requireTrial(plan, now)
     if (role !== 'owner' && !GUESTS_ON_OWNER_PLAN) requireTrial(entitlement, now)
   }
@@ -1071,9 +1268,9 @@ async function client(request: Request, env: RemoteEnv, path: string, match: Reg
     deviceGeneration: current.generation, expiresAt: Math.min(caller.expiresAt, current.expires_at) })
   if (verb === 'pipe') {
     requireValue(request.method === 'GET' && request.headers.get('upgrade')?.toLowerCase() === 'websocket', 'webSocketRequired', 426)
-    await internet(true)
     const current = await signer(new Uint8Array())
     requireValue(current.approved === 1, 'deviceNotApproved')
+    await internet(true)
     await rate(env, `pipe:${row.id}:${current.id}`, now, 12)
     const response = await room(env, row.id, 'client-pipe', { access: await access(env, row, now), identity: identity(current), entitlement: plan })
     // Opening the station from this computer is use, as a browser's ticket is.
@@ -1115,7 +1312,7 @@ async function client(request: Request, env: RemoteEnv, path: string, match: Reg
       // to the owner's own address, which we have only when the caller is the owner (a guest's
       // sign-in sends nothing, the device stays held); a no-op too without the provider secret.
       await deviceAddedNotice(env, { accountId: caller.accountId, stationId: row.id, deviceId: current.id,
-        toEmail: role === 'owner' ? caller.email : null, stationName: row.name, deviceName: name, kind }, now)
+        ownerSignIn: role === 'owner' ? caller.email : null, stationName: row.name, deviceName: name, kind }, now)
       return json({ deviceId: current.id, approved: true, expiresAt: UNTIL_REMOVED, renewsUntil: null })
     }
     if (current) return json({ deviceId: current.id, approved: current.approved === 1, expiresAt: current.expires_at, renewsUntil: null })
@@ -1136,14 +1333,14 @@ async function client(request: Request, env: RemoteEnv, path: string, match: Reg
       // to the owner's own address, which we have only when the caller is the owner (a guest's
       // sign-in sends nothing, the device stays held); a no-op too without the provider secret.
       await deviceAddedNotice(env, { accountId: caller.accountId, stationId: row.id, deviceId,
-        toEmail: role === 'owner' ? caller.email : null, stationName: row.name, deviceName: name, kind }, now)
+        ownerSignIn: role === 'owner' ? caller.email : null, stationName: row.name, deviceName: name, kind }, now)
     }
     return json({ deviceId, approved: approveAs !== null, expiresAt, renewsUntil: null })
   }
-  await internet(verb === 'turn')
   fieldsOf(bytes, [])
   const current = await signer(bytes)
   requireValue(current.approved === 1, 'deviceNotApproved')
+  await internet(verb === 'turn')
   const policy = await access(env, row, now)
   // Past exactly the checks a browser's ticket is.
   observerDeadline(policy, identity(current), plan, now)
@@ -1151,7 +1348,7 @@ async function client(request: Request, env: RemoteEnv, path: string, match: Reg
     // The relay a browser's stream has, for this device's two internet roads. Each entry is a username
     // and a password, which is what the client core's TURN client takes.
     await rate(env, `turn:${row.id}:${current.id}`, now, 12)
-    return json({ iceServers: await relayServers(env, Math.min(STATION_ADMISSION_MS, plan.expiresAt - now)) })
+    return json({ iceServers: await relay(env, row.account_id, plan, now, role !== 'owner') })
   }
   if (verb === 'renew') {
     const response = await room(env, row.id, 'pipe-renew', { access: policy, identity: identity(current), entitlement: plan })
@@ -1223,6 +1420,22 @@ function hsts(request: Request, response: Response): Response {
   const result = new Response(response.body, response)
   result.headers.set('strict-transport-security', 'max-age=31536000')
   return result
+}
+
+/** A relay credential for a device of a station whose account is `accountId`, already admitted as a
+ *  ticket or a pipe would be: counted against that account's hour first, its own or, for a `guest`'s
+ *  device, its guests' (refused `tryLater` past it, before the provider is asked), lasting
+ *  `RELAY_TTL_MS` or what is left of `plan`, whichever is less, and recorded in the account's month
+ *  once the provider has minted it. */
+async function relay(env: RemoteEnv, accountId: string, plan: AccountEntitlement, now: number, guest: boolean): Promise<Awaited<ReturnType<typeof relayServers>>> {
+  await rate(env, guest ? `turn-guests:${accountId}` : `turn-account:${accountId}`, now,
+    guest ? GUEST_RELAY_PER_HOUR : RELAY_PER_HOUR, HOUR_MS)
+  const seconds = Math.ceil(Math.min(RELAY_TTL_MS, plan.expiresAt - now) / 1000)
+  const servers = await relayServers(env, seconds * 1000)
+  await env.DB.prepare(`INSERT INTO relay_usage(account_id,month,mints,granted_seconds,updated_at) VALUES(?,?,1,?,?)
+    ON CONFLICT(account_id,month) DO UPDATE SET mints=mints+1, granted_seconds=granted_seconds+excluded.granted_seconds, updated_at=excluded.updated_at`)
+    .bind(accountId, new Date(now).toISOString().slice(0, 7), seconds, now).run()
+  return servers
 }
 
 // THE STREAM'S RELAY. Cloudflare Realtime TURN credentials, minted with the service's own key for

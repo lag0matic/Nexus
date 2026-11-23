@@ -158,7 +158,7 @@ four empty keys for your own:
 |---|---|---|
 | `F1` | CQ | `CQ CQ CQ DE {MYCALL} {MYCALL} K` |
 | `F2` | Answer | `{CALL} DE {MYCALL} {MYCALL} K` |
-| `F3` | Exchange | `{CALL} DE {MYCALL} UR 599 599 K` |
+| `F3` | Exchange | `{CALL} DE {MYCALL} UR {RST} {RST} K` |
 | `F4` | 73 | `{CALL} DE {MYCALL} TU 73 SK` |
 | `F5`–`F8` | — | empty |
 
@@ -169,26 +169,30 @@ the next caller:
 | Key | Label | Sends |
 |---|---|---|
 | `F1` | CQ | `CQ TEST {MYCALL} {MYCALL} CQ` |
-| `F2` | Exch | `{CALL} 599 {EXCH} {EXCH}` |
+| `F2` | Exch | `{CALL} {RST} {EXCH} {EXCH}` |
 | `F3` | TU | `TU {MYCALL} CQ` |
 | `F4` | My call | `{MYCALL} {MYCALL}` |
 | `F5` | His call | `{CALL}` |
-| `F6` | S&P exch | `TU 599 {EXCH} {EXCH}` |
+| `F6` | S&P exch | `TU {RST} {EXCH} {EXCH}` |
 | `F7` | B4 | `{CALL} QSO B4 TU {MYCALL}` |
 | `F8` | AGN | `AGN? AGN?` |
 
 Click a macro, or press its F-key. The keys work whenever the RTTY cockpit is on
 screen, including while you are typing in Their call…, the compose bar or the
 log strip; holding one down sends it once. On a Mac keyboard, hold **fn**.
-Every macro goes out on a line of its own and ends with a space, the way RTTY
-contest messages are written: your call starts a line on the other station's
-screen, and the last word of the message is complete for their logger. What you
-type in the compose bar goes out exactly as typed.
+Every macro ends with a space, the way RTTY contest messages are written, so the
+last word of the message is complete for the other station's logger. Every over —
+a macro, a line you type in the compose bar, an Auto call over — also starts and
+ends on a new line, so your call starts a line on their screen; that is
+**Start and end each RTTY over on a new line** in
+[Settings ▸ Digital ▸ RTTY](settings-reference.md#rtty), on by default. Turn it off
+and Nexus adds no new lines of its own; a line you type goes out as typed.
 
 The tokens: `{MYCALL}` is your callsign from
 [Settings ▸ Station](settings-reference.md#station); `{CALL}` is the Their-call field;
 `{RST}` is the report, always `599`; `{EXCH}` is your exchange for the contest you
-are running, without the report. A message that needs a value it does not have —
+are running, without the report; `{NL}` is a new line (CR LF) wherever you put it —
+the Auto call messages understand it too. A message that needs a value it does not have —
 `{CALL}` with Their call… empty, `{EXCH}` with no contest running — is not sent,
 and a toast says which. Hovering a macro shows it with your call and theirs filled
 in, so you can read what will key before you click it. The tokens also expand in the

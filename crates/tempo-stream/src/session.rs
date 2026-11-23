@@ -64,8 +64,9 @@
 //! - **Control must be reliable and ordered.** A `control` channel opened any other way is not used:
 //!   a Stop that the channel is allowed to drop is not a Stop.
 //! - **Where the picture goes** ([`Session::path`]): the selected pair's remote address, from
-//!   str0m's own statistics every [`STATS_EVERY`], read by [`crate::lan::path`]. The picture's size
-//!   and bit rate follow it (`video::picture::Bound`); nothing else does.
+//!   str0m's own statistics every [`STATS_EVERY`], read by [`crate::lan::path`], or
+//!   [`Path::Relay`] when it is the address of a relayed (TURN) candidate the page named. The
+//!   picture's size and bit rate follow it (`video::picture::Bound`); nothing else does.
 //! - **What the link carries** ([`Session::estimate`], 2026-10-03): str0m's own bandwidth
 //!   estimation (Google congestion control on the page's transport-wide feedback), read from the
 //!   same statistics, so the picture's bit rate follows the link (`video::rate`) instead of a fixed
@@ -83,7 +84,7 @@ use str0m::channel::{ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, CandidateKind, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::frame_clock::VideoClock;
 use crate::offer::{self, OfferRefusal};
@@ -158,6 +159,19 @@ pub fn receive_ends_session(error: &std::io::Error) -> bool {
     let one_datagram = error.kind() == ConnectionReset
         || (cfg!(windows) && matches!(error.raw_os_error(), Some(WSAEMSGSIZE | WSAENETRESET)));
     !matches!(error.kind(), WouldBlock | TimedOut | Interrupted) && !one_datagram
+}
+
+/// Which path the picture takes to `peer`, the selected pair's remote address, given `relays`, the
+/// addresses of the relayed (TURN) candidates the page named and the session took: [`Path::Relay`]
+/// when `peer` is one of them, whatever range it is in (a relay may sit on the shack's own network);
+/// otherwise the shack's own network or the internet, as [`crate::lan::path`] reads the address.
+/// A pure function, so its decision is tested on every platform, not only where a session runs.
+fn path_of(relays: &[SocketAddr], peer: SocketAddr) -> Path {
+    if relays.contains(&peer) {
+        Path::Relay
+    } else {
+        crate::lan::path(peer)
+    }
 }
 
 /// The most of the page's candidates one session tries, from its offer and its trickle together.
@@ -309,6 +323,10 @@ pub struct Session {
     clock: VideoClock,
     /// Where the picture goes, once ICE has selected a pair.
     path: Option<Path>,
+    /// The addresses of the relayed (TURN) candidates the page named and the session took: a
+    /// selected pair whose remote end is one of them is [`Path::Relay`]. At most
+    /// [`CANDIDATES_IN_ALL`].
+    relays: Vec<SocketAddr>,
     /// What the link carries, in kbit/s, as str0m last estimated it; `None` for a session with no
     /// estimation (an offer without transport-wide feedback).
     estimate: Option<u32>,
@@ -421,6 +439,7 @@ impl Session {
             audio: None,
             clock: VideoClock::new(now),
             path: None,
+            relays: Vec::new(),
             estimate: estimated.then_some(START_KBPS),
             wanted: None,
             tried: 0,
@@ -494,6 +513,9 @@ impl Session {
         }
         self.taken += 1;
         self.tried += usize::from(tried);
+        if candidate.kind() == CandidateKind::Relayed {
+            self.relays.push(candidate.addr());
+        }
         self.rtc.add_remote_candidate(candidate);
         self.pump(now);
         true
@@ -511,7 +533,8 @@ impl Session {
     /// the station may not try ([`may_try`]) is never read: str0m would answer a check there, and
     /// then try that address itself.
     pub fn receive(&mut self, now: Instant, source: SocketAddr, data: &[u8]) -> bool {
-        if self.closed || !may_try(source) {
+        // ⛔ Nor one str0m's ICE agent would panic on (`crate::stun::integrity_first`).
+        if self.closed || !may_try(source) || crate::stun::integrity_first(data) {
             return false;
         }
         let Ok(receive) = Receive::new(Protocol::Udp, source, self.base, data) else {
@@ -783,7 +806,7 @@ impl Session {
             Event::KeyframeRequest(_) => self.events.push(SessionEvent::KeyframeRequest),
             Event::PeerStats(stats) => {
                 if let Some(pair) = stats.selected_candidate_pair {
-                    self.path = Some(crate::lan::path(pair.remote.addr));
+                    self.path = Some(path_of(&self.relays, pair.remote.addr));
                 }
                 // The estimate as str0m holds it now. Its `EgressBitrateEstimate` event is a
                 // three-second average, which would follow a link that narrows seconds late.
@@ -844,6 +867,24 @@ mod tests {
             Session::accept(&fixture_offer(), base, now).err(),
             Some(Refusal::Unavailable)
         );
+    }
+
+    /// The selected pair's path, on every platform (the session test that reaches it runs on
+    /// Windows only): a pair whose remote end is a relayed candidate the page named is the relay's,
+    /// even at a private address; a direct pair is the internet's, a private one the LAN's; with no
+    /// relayed candidate named, no pair is ever the relay's.
+    #[test]
+    fn the_selected_pair_is_relayed_only_at_a_relayed_candidate_the_page_named() {
+        let at = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        let relays = [at("198.51.100.77:3478"), at("10.9.9.9:3478")];
+        assert_eq!(path_of(&relays, at("198.51.100.77:3478")), Path::Relay);
+        assert_eq!(path_of(&relays, at("10.9.9.9:3478")), Path::Relay);
+        // The relay's host at another port is not the relayed candidate.
+        assert_eq!(path_of(&relays, at("198.51.100.77:3479")), Path::Internet);
+        assert_eq!(path_of(&relays, at("203.0.113.8:50000")), Path::Internet);
+        assert_eq!(path_of(&relays, at("192.168.1.20:50000")), Path::Lan);
+        assert_eq!(path_of(&[], at("198.51.100.77:3478")), Path::Internet);
+        assert_eq!(path_of(&[], at("10.9.9.9:3478")), Path::Lan);
     }
 
     /// ICE sends checks to every candidate the page offered, and a destination that refuses one
@@ -2397,6 +2438,17 @@ mod tests {
                 station.take_events()
             );
             assert!(page.rtc.is_connected());
+            // The picture crosses the relay: once the statistics have read the selected pair, the
+            // path is the relay's, which the lower-bandwidth mode bounds (operator decision).
+            travel(
+                &mut page,
+                &mut station,
+                &mut now,
+                STATS_EVERY * 2,
+                PUBLIC,
+                RELAY,
+            );
+            assert_eq!(station.path(), Some(Path::Relay));
         }
     }
 }
