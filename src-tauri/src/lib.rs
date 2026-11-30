@@ -31470,8 +31470,14 @@ fn atu_bypass(state: State<'_, SharedEngine>) -> Result<AppSnapshot, String> {
 }
 
 /// Stop transmitting now: drop any queued frames and clear the TX indicator.
+///
+/// ⛔ COUNTED BEFORE THE ENGINE'S LOCK IS ASKED FOR: the radio loop holds it through an over's
+/// key-time CAT (Split Operation's writes, seconds on a slow radio), and reads the count between
+/// those writes and just before the key, so the stop keys nothing instead of landing after the
+/// key (`tempo_app::engine::StopTx`). The halt itself follows under the lock.
 #[tauri::command(async)]
 fn halt_tx(state: State<'_, SharedEngine>) -> Result<AppSnapshot, String> {
+    tempo_app::engine::press_station_stop_tx();
     let mut eng = engine_lock(&state);
     eng.halt_tx();
     Ok(eng.snapshot())
@@ -33190,16 +33196,28 @@ fn redecode(state: State<'_, SharedEngine>) -> Result<AppSnapshot, String> {
 }
 
 /// Start a CQ run; `dir` = a directed-CQ token ("DX"/"NA"/"POTA"/…) or None
-/// for a plain CQ (also clears a sticky directed token). `afar`: as [`set_tx_enabled`]'s.
+/// for a plain CQ (also clears a sticky directed token). `text`: the CQ typed in the Tx6 row,
+/// which is sent as typed and stands in for `dir`
+/// ([`tempo_app::engine::Engine::start_cq_as_typed`]); a caller that sends none (the Remote page)
+/// gets the CQ built from Settings. `rewrite`: `text` is the Tx6 box as WSJT-X's `genCQMsg`
+/// wrote it again mid-run, which a station calling CQ keys at its next over and nothing else
+/// reads ([`tempo_app::engine::Engine::rewrite_cq`]); no run is started. `afar`: as
+/// [`set_tx_enabled`]'s.
 #[tauri::command(async)]
 fn start_cq(
     state: State<'_, SharedEngine>,
     dir: Option<String>,
+    text: Option<String>,
+    rewrite: Option<bool>,
     afar: Option<command_dispatch::Afar>,
 ) -> Result<AppSnapshot, String> {
     let mut eng = engine_lock(&state);
     command_dispatch::still_bound(&eng, afar.as_ref())?;
-    eng.start_cq(dir.as_deref())?;
+    match (text.as_deref(), rewrite == Some(true)) {
+        (Some(typed), true) => eng.rewrite_cq(typed)?,
+        (Some(typed), false) => eng.start_cq_as_typed(typed)?,
+        (None, _) => eng.start_cq(dir.as_deref())?,
+    }
     command_dispatch::started_from_afar(&mut eng, afar.as_ref());
     Ok(eng.snapshot())
 }
@@ -33208,14 +33226,17 @@ fn start_cq(
 /// row's while a contest runs. `dir` is the direction of the CQ typed in the Tx6 row, which the
 /// contest's Running calls where WSJT-X has no activity for the contest; `None` for a plain CQ,
 /// and from a caller that sends none. Outside a contest the row keeps `start_cq`, which sends the
-/// CQ it shows. `afar`: as [`set_tx_enabled`]'s.
+/// CQ it shows. `text`: the Tx6 row's text, which Call CQ calls as typed, as WSJT-X's Call CQ keys
+/// its Tx6 ([`tempo_app::engine::Engine::start_running_as_typed`]); it stands in for `dir`.
+/// `afar`: as [`set_tx_enabled`]'s.
 #[tauri::command(async)]
 fn start_running(
     state: State<'_, SharedEngine>,
     dir: Option<String>,
+    text: Option<String>,
     afar: Option<command_dispatch::Afar>,
 ) -> Result<AppSnapshot, String> {
-    start_running_on(&state, dir, afar.as_ref())
+    start_running_on(&state, dir, text, afar.as_ref())
 }
 
 /// [`start_running`]'s body, over a plain handle. Call CQ can enter the contest's Running from
@@ -33224,6 +33245,7 @@ fn start_running(
 fn start_running_on(
     engine: &SharedEngine,
     dir: Option<String>,
+    text: Option<String>,
     afar: Option<&command_dispatch::Afar>,
 ) -> Result<AppSnapshot, String> {
     tempo_app::engine::act_opening_session(
@@ -33231,7 +33253,10 @@ fn start_running_on(
         |eng| eng.start_running_opens_session(),
         |eng| {
             command_dispatch::still_bound(eng, afar)?;
-            eng.start_running_with_cq(dir.as_deref())?;
+            match text.as_deref() {
+                Some(typed) => eng.start_running_as_typed(typed)?,
+                None => eng.start_running_with_cq(dir.as_deref())?,
+            }
             command_dispatch::started_from_afar(eng, afar);
             Ok(())
         },
@@ -53943,6 +53968,8 @@ pub fn run() {
             return;
         }
     };
+    // Stop TX counted without the engine's lock reaches this engine (`StopTx`).
+    tempo_app::engine::register_station_stop_tx(launched.stop_tx_handle());
     let engine: SharedEngine = Arc::new(Mutex::new(launched));
     #[cfg(feature = "radio")]
     {
@@ -66913,9 +66940,16 @@ mod tests {
         let reply = pst.local_addr().expect("its port").port() + 1;
         let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let log = heard.clone();
+        // The link sends from its reply socket, the port above the fake's: only that is the link.
+        // The fake's port is an ephemeral one any process on this machine may still be sending
+        // to, and a stray datagram recorded as the link's fails a test of what the link sent.
+        let link_at = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, reply));
         std::thread::spawn(move || {
             let mut buf = [0u8; 256];
-            while let Ok((n, _)) = pst.recv_from(&mut buf) {
+            while let Ok((n, from)) = pst.recv_from(&mut buf) {
+                if from != link_at {
+                    continue;
+                }
                 let d = String::from_utf8_lossy(&buf[..n]).to_string();
                 let answer: Option<&[u8]> = match d.as_str() {
                     "<PST>AZ?</PST>" => Some(b"AZ:100.0\r"),
@@ -76961,7 +76995,7 @@ mod contest_entry_command_tests {
     #[test]
     fn call_cq_enters_the_contest_with_its_rows() {
         let (dir, engine) = back_in_ft8_qso_mode("contest-entry-cq");
-        let snap = crate::start_running_on(&engine, None, None).expect("the run starts");
+        let snap = crate::start_running_on(&engine, None, None, None).expect("the run starts");
         let fd = snap.field_day.as_ref().expect("in the contest");
         assert!(fd.running, "the contest's Running");
         assert!(k9new_worked(&snap), "the session's sweep holds K9NEW");

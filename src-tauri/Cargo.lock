@@ -5637,7 +5637,7 @@ dependencies = [
 
 [[package]]
 name = "tempo"
-version = "1.25.0-longwave.18"
+version = "1.25.1-longwave.19"
 dependencies = [
  "futures-util",
  "gdk",
